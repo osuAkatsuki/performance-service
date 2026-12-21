@@ -33,6 +33,10 @@ const MAX_CATCH_UP_PASSES: usize = 5;
 /// `src/usecases/scores.rs`). 30 seconds leaves a wide margin over those.
 const RACE_MARGIN_SECONDS: i32 = 30;
 const PROGRESS_LOG_INTERVAL: usize = 1000;
+/// A beatmap whose transaction MySQL rolls back to break a deadlock is recalculated again, up to
+/// this many times in all. Beatmaps lock the `user_stats` rows of the players they share in the
+/// same order, so only a submission can be the other side.
+const MAX_ATTEMPTS: usize = 3;
 
 /// A game mode with relax, autopilot or neither: a scores table and its stats.
 #[derive(Clone, Copy, Debug)]
@@ -115,6 +119,7 @@ pub struct RecalculationRun {
     /// In a dry run, the pp and statuses it would have written, for the players' stats
     planned: Option<Mutex<PlannedChanges>>,
     change_log: Option<ChangeLog>,
+    progress: Progress,
 }
 
 impl RecalculationRun {
@@ -235,21 +240,24 @@ impl ChangeLog {
         first_place_change: Option<&FirstPlaceChange>,
     ) -> anyhow::Result<()> {
         let table = scope.scores_table();
-        let mut file = self.file.lock().await;
+        use std::fmt::Write as _;
+
+        // One write per beatmap, so a failed write cuts off at most its own lines
+        let mut lines = String::new();
         for Change { score_id, old, new } in pp_changes {
-            writeln!(file, "pp\t{table}\t{score_id}\t{old}\t{new}")?;
+            writeln!(lines, "pp\t{table}\t{score_id}\t{old}\t{new}")?;
         }
         for Change { score_id, old, new } in status_changes {
-            writeln!(file, "completed\t{table}\t{score_id}\t{old}\t{new}")?;
+            writeln!(lines, "completed\t{table}\t{score_id}\t{old}\t{new}")?;
         }
         for change in stats_changes {
             writeln!(
-                file,
+                lines,
                 "stats\t{}\t{}\t{}\t{}\t{}",
                 scope.stats_mode(),
                 change.user_id,
                 change.ranked_score,
-                change.old_grade.column(),
+                change.old_grade.map_or("-", |grade| grade.column()),
                 change.new_grade.column(),
             )?;
         }
@@ -259,7 +267,7 @@ impl ChangeLog {
                 None => "-\t-".to_owned(),
             };
             writeln!(
-                file,
+                lines,
                 "first_place\t{beatmap_md5}\t{}\t{}\t{}\t{}",
                 scope.mode,
                 scope.rx,
@@ -267,6 +275,8 @@ impl ChangeLog {
                 holder(change.new),
             )?;
         }
+        let mut file = self.file.lock().await;
+        file.write_all(lines.as_bytes())?;
         file.flush()?;
         Ok(())
     }
@@ -289,10 +299,14 @@ impl Window {
     }
 }
 
-/// The beatmaps a run finished, when, and the players whose scores they changed, so that a stopped
-/// run can resume where it was, still catch up with submissions that raced the beatmaps it
-/// finished, and recalculate those players.
-struct Progress {
+/// The players whose scores a run is changing, and the beatmaps it finished and when, so that a
+/// stopped run can resume where it was, recalculate those players, and still catch up with
+/// submissions that raced the beatmaps it finished. A beatmap's players are recorded before its
+/// transaction commits, and the beatmap after, so a stop between them only redoes the beatmap.
+///
+/// Its lines are `players <mode> <rx> <user_id,...>` and
+/// `beatmap <mode> <rx> <beatmap_md5> <started> <finished>`, each written in one write.
+pub struct Progress {
     done: HashMap<(i32, i32), ScopeProgress>,
     file: Option<Mutex<std::fs::File>>,
 }
@@ -317,34 +331,51 @@ impl Progress {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(e) => return Err(e.into()),
         };
+        // A last line without its newline was cut off by a stopped run or a full disk: whatever
+        // it recorded is redone.
+        let complete = text.rfind('\n').map_or(0, |end| end + 1);
+        if complete < text.len() {
+            log::warn!(line = &text[complete..]; "Ignoring the progress file's last line: its write was cut off");
+        }
+
         let mut done: HashMap<(i32, i32), ScopeProgress> = HashMap::new();
-        for (number, line) in text.lines().enumerate() {
+        for (number, line) in text[..complete].lines().enumerate() {
             let fields: Vec<&str> = line.split(' ').collect();
-            let [mode, rx, beatmap_md5, started, finished, users] = fields[..] else {
-                anyhow::bail!(
-                    "{}:{}: expected `mode rx beatmap_md5 started finished user_ids`, got {line:?}",
+            let invalid = || {
+                anyhow!(
+                    "{}:{}: expected `players mode rx user_ids` or `beatmap mode rx beatmap_md5 started finished`, got {line:?}",
                     path.display(),
                     number + 1
-                );
+                )
             };
-            let scope = done.entry((mode.parse()?, rx.parse()?)).or_default();
-            scope.windows.insert(
-                beatmap_md5.to_owned(),
-                Window {
-                    started: started.parse()?,
-                    finished: finished.parse()?,
-                },
-            );
-            if users != "-" {
-                for user_id in users.split(',') {
-                    scope.affected_users.insert(user_id.parse()?);
+            match fields[..] {
+                ["players", mode, rx, users] => {
+                    let scope = done.entry((mode.parse()?, rx.parse()?)).or_default();
+                    for user_id in users.split(',') {
+                        scope
+                            .affected_users
+                            .insert(user_id.parse().map_err(|_| invalid())?);
+                    }
                 }
+                ["beatmap", mode, rx, beatmap_md5, started, finished] => {
+                    let window = Window {
+                        started: started.parse().map_err(|_| invalid())?,
+                        finished: finished.parse().map_err(|_| invalid())?,
+                    };
+                    done.entry((mode.parse()?, rx.parse()?))
+                        .or_default()
+                        .windows
+                        .insert(beatmap_md5.to_owned(), window);
+                }
+                _ => return Err(invalid()),
             }
         }
+
         let file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(path)?;
+        file.set_len(complete as u64)?;
         Ok(Self {
             done,
             file: Some(Mutex::new(file)),
@@ -359,30 +390,38 @@ impl Progress {
             .unwrap_or_default()
     }
 
+    /// Records players whose scores are about to change, so a resumed run recalculates them.
+    pub async fn record_players(&self, scope: Scope, user_ids: &[i32]) -> anyhow::Result<()> {
+        if user_ids.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<String> = user_ids.iter().map(i32::to_string).collect();
+        self.write_line(format!(
+            "players {} {} {}\n",
+            scope.mode,
+            scope.rx,
+            ids.join(",")
+        ))
+        .await
+    }
+
     async fn mark_done(
         &self,
         scope: Scope,
         beatmap_md5: &str,
         window: Window,
-        affected_users: &[i32],
     ) -> anyhow::Result<()> {
-        let Some(file) = &self.file else {
-            return Ok(());
-        };
-        let users = if affected_users.is_empty() {
-            "-".to_owned()
-        } else {
-            let ids: Vec<String> = affected_users.iter().map(i32::to_string).collect();
-            ids.join(",")
-        };
-        writeln!(
-            file.lock().await,
-            "{} {} {beatmap_md5} {} {} {users}",
-            scope.mode,
-            scope.rx,
-            window.started,
-            window.finished
-        )?;
+        self.write_line(format!(
+            "beatmap {} {} {beatmap_md5} {} {}\n",
+            scope.mode, scope.rx, window.started, window.finished
+        ))
+        .await
+    }
+
+    async fn write_line(&self, line: String) -> anyhow::Result<()> {
+        if let Some(file) = &self.file {
+            file.lock().await.write_all(line.as_bytes())?;
+        }
         Ok(())
     }
 }
@@ -417,6 +456,14 @@ impl ScopeTotals {
         self.scores_reaching_cap += outcome.scores_reaching_cap;
         self.unknown_beatmaps += usize::from(outcome.unknown_beatmap);
     }
+}
+
+fn is_deadlock(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<sqlx::Error>()
+        .and_then(sqlx::Error::as_database_error)
+        .and_then(|error| error.code())
+        .is_some_and(|code| code == "40001")
 }
 
 fn unix_time() -> anyhow::Result<i32> {
@@ -520,7 +567,6 @@ async fn recalculate_beatmaps(
     scope: Scope,
     md5s: Vec<String>,
     deploy_args: &DeployArgs,
-    progress: &Progress,
     ctx: Arc<Context>,
     run: Arc<RecalculationRun>,
     totals: &mut ScopeTotals,
@@ -539,7 +585,24 @@ async fn recalculate_beatmaps(
                     let outcome = tokio::spawn({
                         let md5 = md5.clone();
                         async move {
-                            beatmap::recalculate_beatmap(&md5, scope, &filters, ctx, &run).await
+                            let mut attempt = 1;
+                            loop {
+                                let result = beatmap::recalculate_beatmap(
+                                    &md5,
+                                    scope,
+                                    &filters,
+                                    ctx.clone(),
+                                    &run,
+                                )
+                                .await;
+                                match result {
+                                    Err(e) if attempt < MAX_ATTEMPTS && is_deadlock(&e) => {
+                                        log::warn!(beatmap_md5 = md5.as_str(), attempt = attempt; "Recalculating beatmap lost a deadlock; retrying");
+                                        attempt += 1;
+                                    }
+                                    result => break result,
+                                }
+                            }
                         }
                     })
                     .await??;
@@ -575,11 +638,12 @@ async fn recalculate_beatmaps(
                         "Recalculated beatmap",
                     );
                 }
-                if let Err(e) = progress
-                    .mark_done(scope, &md5, window, &outcome.affected_users)
-                    .await
-                {
-                    log::error!(error = e.to_string(); "Recording progress failed");
+                // Committed but not recorded as done: a resumed run redoes it, which changes nothing
+                if let Err(e) = run.progress.mark_done(scope, &md5, window).await {
+                    log::error!(beatmap_md5 = md5.as_str(), error = e.to_string(); "Recording progress failed");
+                    totals
+                        .failed
+                        .push((md5.clone(), format!("recording progress failed: {e}")));
                 }
                 totals.add(outcome);
                 windows.insert(md5, window);
@@ -673,8 +737,8 @@ pub async fn serve(context: Context) -> anyhow::Result<()> {
             .as_ref()
             .map(ChangeLog::open)
             .transpose()?,
+        progress: Progress::open(options.progress_file.as_ref())?,
     });
-    let progress = Progress::open(options.progress_file.as_ref())?;
 
     if run.dry_run {
         log::info!("Dry run started; score, status, stats, first place, leaderboard, and cache writes will be logged but not performed");
@@ -688,7 +752,7 @@ pub async fn serve(context: Context) -> anyhow::Result<()> {
         if !deploy_args.total_pp_only {
             let all_md5s =
                 beatmaps_to_recalculate(scope, &deploy_args.filters, ctx.clone()).await?;
-            let done = progress.done(scope);
+            let done = run.progress.done(scope);
             let mut windows = done.windows;
             totals.affected_users.extend(done.affected_users);
             let todo: Vec<String> = all_md5s
@@ -709,7 +773,6 @@ pub async fn serve(context: Context) -> anyhow::Result<()> {
                     scope,
                     todo,
                     &deploy_args,
-                    &progress,
                     ctx.clone(),
                     run.clone(),
                     &mut totals,
@@ -734,7 +797,6 @@ pub async fn serve(context: Context) -> anyhow::Result<()> {
                     scope,
                     raced,
                     &deploy_args,
-                    &progress,
                     ctx.clone(),
                     run.clone(),
                     &mut totals,

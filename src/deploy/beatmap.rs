@@ -70,7 +70,7 @@ pub struct BeatmapOutcome {
     pub changed_pp: usize,
     pub changed_statuses: usize,
     pub moved_bests: usize,
-    /// Players with no single stored best here, whose ranked score and grades were left alone
+    /// Players with more than one stored best here, whose ranked score and grades were left alone
     pub inconsistent_bests: usize,
     pub changed_first_place: bool,
     /// Scores whose new pp reaches the pp at which score-service would have restricted their
@@ -105,7 +105,8 @@ pub struct FirstPlace {
 pub struct StatsChange {
     pub user_id: i32,
     pub ranked_score: i64,
-    pub old_grade: Grade,
+    /// None when the player had no best here, so the new one is their first
+    pub old_grade: Option<Grade>,
     pub new_grade: Grade,
 }
 
@@ -125,8 +126,11 @@ struct Plan {
     stats_changes: Vec<StatsChange>,
     first_place: FirstPlaceRule,
     affected_users: Vec<i32>,
+    /// Bests that moved to another score, or that a player got here for the first time
     moved_bests: usize,
-    inconsistent_bests: usize,
+    /// Players without a single stored best here: their statuses are fixed, but which old best
+    /// their stats counted is unknown, so their ranked score and grades are left alone
+    inconsistent_best_users: Vec<i32>,
 }
 
 /// The first place a beatmap should have, when it differs from the stored one.
@@ -187,13 +191,22 @@ pub async fn recalculate_beatmap(
     };
 
     let plan = plan(scope, &scores, &new_pp);
+    for user_id in &plan.inconsistent_best_users {
+        log::warn!(
+            beatmap_md5 = beatmap_md5,
+            mode = scope.mode,
+            rx = scope.rx,
+            user_id = user_id;
+            "Player had no single best on the beatmap: statuses fixed, ranked score and grades left as they are",
+        );
+    }
     let mut outcome = BeatmapOutcome {
         affected_users: plan.affected_users.clone(),
         recalculated_scores: selected.len(),
         changed_pp: plan.pp_changes.len(),
         changed_statuses: plan.status_changes.len(),
         moved_bests: plan.moved_bests,
-        inconsistent_bests: plan.inconsistent_bests,
+        inconsistent_bests: plan.inconsistent_best_users.len(),
         ..Default::default()
     };
 
@@ -232,6 +245,9 @@ pub async fn recalculate_beatmap(
             run.plan_completed(change.score_id, change.new).await?;
         }
     } else {
+        run.progress
+            .record_players(scope, &plan.affected_users)
+            .await?;
         write_changes(
             scope,
             beatmap_md5,
@@ -333,7 +349,8 @@ fn plan(scope: Scope, scores: &[BeatmapScore], new_pp: &HashMap<i64, f32>) -> Pl
     // A best that moves to another score moves the player's ranked score and grades on ranked
     // beatmaps, as a submission would.
     let mut stats_changes = Vec::new();
-    let (mut moved_bests, mut inconsistent_bests) = (0, 0);
+    let mut moved_bests = 0;
+    let mut inconsistent_best_users = Vec::new();
     let mut affected_users: Vec<i32> = affected_users.into_iter().collect();
     affected_users.sort_unstable();
     for &user_id in &affected_users {
@@ -344,20 +361,25 @@ fn plan(scope: Scope, scores: &[BeatmapScore], new_pp: &HashMap<i64, f32>) -> Pl
         };
         let stored_bests: Vec<&&BeatmapScore> =
             user_scores.iter().filter(|s| s.completed == 3).collect();
-        let [old_best] = stored_bests.as_slice() else {
-            inconsistent_bests += 1;
-            continue;
+        let old_best = match stored_bests.as_slice() {
+            [old_best] => Some(old_best),
+            _ => {
+                inconsistent_best_users.push(user_id);
+                continue;
+            }
         };
-        if old_best.id == new_best.id {
+        if old_best.is_some_and(|old_best| old_best.id == new_best.id) {
             continue;
         }
 
         moved_bests += 1;
         if rules::is_ranked(ranked) {
+            let old_score = old_best.map_or(0, |old_best| i64::from(old_best.total_score));
             stats_changes.push(StatsChange {
                 user_id,
-                ranked_score: i64::from(new_best.total_score) - i64::from(old_best.total_score),
-                old_grade: old_best.hits().grade(scope.mode, old_best.mods),
+                ranked_score: i64::from(new_best.total_score) - old_score,
+                old_grade: old_best
+                    .map(|old_best| old_best.hits().grade(scope.mode, old_best.mods)),
                 new_grade: new_best.hits().grade(scope.mode, new_best.mods),
             });
         }
@@ -382,7 +404,7 @@ fn plan(scope: Scope, scores: &[BeatmapScore], new_pp: &HashMap<i64, f32>) -> Pl
         first_place,
         affected_users,
         moved_bests,
-        inconsistent_bests,
+        inconsistent_best_users,
     }
 }
 
@@ -463,14 +485,14 @@ async fn write_changes(
         } else {
             "ranked_score = IF(ranked_score > ?, ranked_score - ?, 0)"
         };
-        let grades = if change.old_grade == change.new_grade {
-            String::new()
-        } else {
-            format!(
+        let new = change.new_grade.column();
+        let grades = match change.old_grade {
+            Some(old_grade) if old_grade == change.new_grade => String::new(),
+            Some(old_grade) => format!(
                 ", {old} = IF({old} > 0, {old} - 1, 0), {new} = {new} + 1",
-                old = change.old_grade.column(),
-                new = change.new_grade.column(),
-            )
+                old = old_grade.column(),
+            ),
+            None => format!(", {new} = {new} + 1"),
         };
 
         let query =
@@ -727,11 +749,14 @@ mod tests {
             vec![StatsChange {
                 user_id: 10,
                 ranked_score: -100,
-                old_grade: Grade::X,
+                old_grade: Some(Grade::X),
                 new_grade: Grade::S,
             }]
         );
-        assert_eq!((plan.moved_bests, plan.inconsistent_bests), (1, 0));
+        assert_eq!(
+            (plan.moved_bests, plan.inconsistent_best_users.len()),
+            (1, 0)
+        );
         assert_eq!(plan.affected_users, vec![10]);
     }
 
@@ -760,7 +785,10 @@ mod tests {
             }]
         );
         assert!(plan.stats_changes.is_empty());
-        assert_eq!((plan.moved_bests, plan.inconsistent_bests), (0, 1));
+        assert_eq!(
+            (plan.moved_bests, plan.inconsistent_best_users),
+            (0, vec![10])
+        );
     }
 
     #[test]

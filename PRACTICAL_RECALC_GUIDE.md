@@ -47,8 +47,10 @@ container run the recalculation instead of the API server.
 ```bash
 ssh hetzner-new
 tmux new -s pp-recalc
+# A failed run's exit status, not tee's, for every command below
+set -o pipefail
 cd /opt/akatsuki
-docker compose pull performance-service-api
+docker compose pull performance-service-api beatmaps-service
 ```
 
 ### 1. Sync .osu files to disk
@@ -101,10 +103,10 @@ docker compose run --rm --no-deps \
 ### 4. Full run
 
 Keep the progress and changes files on the host, so a stopped run can resume and every change can
-be undone.
+be undone. The logs go to `/opt/akatsuki/logs/*.log`, which Loki collects.
 
 ```bash
-mkdir -p /opt/akatsuki/logs/recalc
+mkdir -p /opt/akatsuki/recalc
 docker compose run --rm --no-deps \
   -e APP_COMPONENT=deploy -e APP_ENV=production \
   -e DEPLOY_MODES=0,1,2,3 -e DEPLOY_RELAX_BITS=0 \
@@ -112,8 +114,8 @@ docker compose run --rm --no-deps \
   -e DEPLOY_OSU_DIR=/osu-files -v /opt/akatsuki/osu-files:/osu-files:ro \
   -e DEPLOY_PROGRESS_FILE=/recalc/vanilla.progress \
   -e DEPLOY_CHANGES_FILE=/recalc/vanilla.changes.tsv \
-  -v /opt/akatsuki/logs/recalc:/recalc \
-  performance-service-api 2>&1 | tee /opt/akatsuki/logs/recalc/vanilla-$(date +%Y%m%d-%H%M%S).log
+  -v /opt/akatsuki/recalc:/recalc \
+  performance-service-api 2>&1 | tee /opt/akatsuki/logs/recalc-vanilla-$(date +%Y%m%d-%H%M%S).log
 ```
 
 Relax and autopilot scores that are stuck at 0 pp, as a separate run:
@@ -126,8 +128,8 @@ docker compose run --rm --no-deps \
   -e DEPLOY_OSU_DIR=/osu-files -v /opt/akatsuki/osu-files:/osu-files:ro \
   -e DEPLOY_PROGRESS_FILE=/recalc/relax-autopilot-0pp.progress \
   -e DEPLOY_CHANGES_FILE=/recalc/relax-autopilot-0pp.changes.tsv \
-  -v /opt/akatsuki/logs/recalc:/recalc \
-  performance-service-api 2>&1 | tee /opt/akatsuki/logs/recalc/relax-autopilot-0pp-$(date +%Y%m%d-%H%M%S).log
+  -v /opt/akatsuki/recalc:/recalc \
+  performance-service-api 2>&1 | tee /opt/akatsuki/logs/recalc-relax-autopilot-0pp-$(date +%Y%m%d-%H%M%S).log
 ```
 
 With `DEPLOY_PP_ZERO=1`, only scores at 0 pp get new pp, but best scores and first places are
