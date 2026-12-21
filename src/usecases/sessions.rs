@@ -3,8 +3,10 @@ use crate::models::queue::QueueRequest;
 use crate::models::queue::QueueResponse;
 use crate::models::rework::{supports_rework_calculation, Rework};
 use crate::repositories;
+use crate::usecases::wrong_passwords;
 use lapin::{options::BasicPublishOptions, BasicProperties};
 use redis::AsyncCommands;
+use std::net::IpAddr;
 use std::ops::DerefMut;
 use std::sync::Arc;
 
@@ -15,34 +17,44 @@ pub struct CreateSessionResponse {
     pub session_token: Option<String>,
 }
 
+/// Accounts without it are banned or locked, and may not log in anywhere.
+const USER_NORMAL: i32 = 1 << 1;
+
 pub async fn create(
     username: String,
     password_md5: String,
+    ip_addr: IpAddr,
     context: Arc<Context>,
 ) -> anyhow::Result<CreateSessionResponse> {
-    let user_info: Option<(i32, String)> =
-        sqlx::query_as("SELECT id, password_md5 FROM users WHERE username_safe = ?")
-            .bind(&username.to_lowercase().replace(" ", "_"))
+    let refused = CreateSessionResponse {
+        success: false,
+        user_id: None,
+        session_token: None,
+    };
+    let username_safe = username.to_lowercase().replace(' ', "_");
+    let user: Option<(i32, String, i32)> =
+        sqlx::query_as("SELECT id, password_md5, privileges FROM users WHERE username_safe = ?")
+            .bind(&username_safe)
             .fetch_optional(context.database.get().await?.deref_mut())
             .await?;
 
-    if user_info.is_none() {
-        return Ok(CreateSessionResponse {
-            success: false,
-            user_id: None,
-            session_token: None,
-        });
+    let user_id = user.as_ref().map(|(user_id, _, _)| *user_id);
+    let Some(attempt) =
+        wrong_passwords::begin_attempt(&context, ip_addr, user_id, &username_safe, &password_md5)
+            .await?
+    else {
+        return Ok(refused);
+    };
+    let Some((user_id, database_bcrypt, privileges)) = user else {
+        return Ok(refused);
+    };
+    if !bcrypt::verify(&password_md5, &database_bcrypt)? {
+        return Ok(refused);
     }
-
-    let (user_id, database_bcrypt) = user_info.unwrap();
-
-    let correct_password = bcrypt::verify(&password_md5, &database_bcrypt)?;
-    if !correct_password {
-        return Ok(CreateSessionResponse {
-            success: false,
-            user_id: None,
-            session_token: None,
-        });
+    attempt.undo(&context).await?;
+    // Only after the password was right, so that guesses don't learn who is banned.
+    if privileges & USER_NORMAL == 0 {
+        return Ok(refused);
     }
 
     let repo = repositories::sessions::SessionsRepository::new(context);
