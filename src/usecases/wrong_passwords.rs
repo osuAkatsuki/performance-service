@@ -18,7 +18,8 @@ pub struct Attempt {
 }
 
 impl Attempt {
-    async fn count(&mut self, context: &Context, key: String) -> anyhow::Result<u64> {
+    /// Adds the password to a key. Returns how many there are, and whether it wasn't there yet.
+    async fn count(&mut self, context: &Context, key: String) -> anyhow::Result<(u64, bool)> {
         let mut redis = context.redis.get_multiplexed_async_connection().await?;
         let (is_new, count): (bool, u64) = redis::pipe()
             .atomic()
@@ -34,7 +35,7 @@ impl Attempt {
         if is_new {
             self.added_to.push(key);
         }
-        Ok(count)
+        Ok((count, is_new))
     }
 
     /// Has to be called if the password was right.
@@ -67,13 +68,14 @@ pub async fn begin_attempt(
 
     // The account comes second, so that a refused address never touches its count.
     let address_key = format!("akatsuki:wrong_passwords:address:{}", network(ip_addr));
-    let from_address = attempt.count(context, address_key).await?;
-    let mut may_go_on = from_address <= LIMIT_PER_ADDRESS
+    let (from_address, is_new) = attempt.count(context, address_key).await?;
+    let mut may_go_on = !is_full(from_address, LIMIT_PER_ADDRESS, is_new)
         || (from_address <= LIMIT_PER_KNOWN_ADDRESS
             && is_known_address(context, user_id, ip_addr).await?);
     if may_go_on {
         let account_key = format!("akatsuki:wrong_passwords:account:{account}");
-        may_go_on = attempt.count(context, account_key).await? <= LIMIT_PER_ACCOUNT
+        let (for_account, is_new) = attempt.count(context, account_key).await?;
+        may_go_on = !is_full(for_account, LIMIT_PER_ACCOUNT, is_new)
             || is_known_address(context, user_id, ip_addr).await?;
     }
     if may_go_on {
@@ -101,6 +103,12 @@ async fn is_known_address(
         .iter()
         .filter_map(|known| known.parse().ok())
         .any(|known| network(known) == network(ip_addr)))
+}
+
+/// Whether an attempt goes over a limit. Once the limit is reached, every password that isn't counted yet goes over it,
+/// and so does every one that is: otherwise the answer would tell which passwords somebody tried.
+fn is_full(count: u64, limit: u64, is_new: bool) -> bool {
+    count > limit || (count == limit && !is_new)
 }
 
 /// Names without an account are counted too, so that it can't be seen which ones exist.
@@ -152,5 +160,23 @@ mod tests {
             make_fingerprint("1001", "5f4dcc3b5aa765d61d8327deb882cf99"),
             "ab5fdef78791e415"
         );
+    }
+
+    // The website, the game server, the score server and the admin panel have the same test with the same values.
+    #[test]
+    fn a_full_set_refuses_every_password_it_doesnt_add() {
+        for (count, limit, is_new, full) in [
+            (9, 10, true, false),
+            (9, 10, false, false),
+            (10, 10, true, false),
+            (10, 10, false, true),
+            (11, 10, true, true),
+        ] {
+            assert_eq!(
+                is_full(count, limit, is_new),
+                full,
+                "{count} {limit} {is_new}"
+            );
+        }
     }
 }
