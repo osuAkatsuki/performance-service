@@ -1,3 +1,4 @@
+use crate::usecases::vanilla_performance::{self, Play, PlayResult};
 use crate::{context::Context, usecases};
 use akatsuki_pp_rs::model::mode::GameMode;
 use akatsuki_pp_rs::Beatmap;
@@ -328,7 +329,7 @@ async fn recalculate_scores(
     Ok(())
 }
 
-/// Vanilla pp for scores with the same mods, as osu! computes it for stable scores.
+/// Vanilla pp for scores with the same mods.
 async fn recalculate_vanilla_scores(
     scores: Vec<LightweightScore>,
     scores_table: &str,
@@ -337,43 +338,25 @@ async fn recalculate_vanilla_scores(
     run: &RecalculationRun,
 ) -> anyhow::Result<()> {
     let first_score = &scores[0];
-
-    // Mods before the mode: converting to mania applies its key mods.
-    let difficulty_attributes = beatmap
-        .performance()
-        .mods(first_score.mods as u32)
-        .try_mode(usecases::vanilla_pp::game_mode(first_score.play_mode)?)
-        .map_err(|_| {
-            anyhow!(
-                "failed to set mode {} for beatmap {}",
-                first_score.play_mode,
-                first_score.beatmap_id
-            )
-        })?
-        .lazer(false)
-        .calculate()
-        .difficulty_attributes();
+    let difficulty =
+        vanilla_performance::difficulty(beatmap, first_score.play_mode, first_score.mods as u32)?;
 
     for score in &scores {
-        let result = difficulty_attributes
-            .clone()
-            .performance()
-            .mods(score.mods as u32)
-            .lazer(false)
-            .combo(score.max_combo as u32)
-            .n300(score.count_300 as u32)
-            .n100(score.count_100 as u32)
-            .n50(score.count_50 as u32)
-            .n_geki(score.count_geki as u32)
-            .n_katu(score.count_katu as u32)
-            .misses(score.count_misses as u32)
-            .legacy_total_score(score.total_score as u32)
-            .calculate();
-
-        let mut pp = round(result.pp() as f32, 2);
-        if pp.is_infinite() || pp.is_nan() {
-            pp = 0.0;
-        }
+        let play = Play {
+            mods: score.mods as u32,
+            max_combo: score.max_combo as u32,
+            misses: score.count_misses as u32,
+            result: PlayResult::HitCounts {
+                n300: score.count_300 as u32,
+                n100: score.count_100 as u32,
+                n50: score.count_50 as u32,
+                n_geki: score.count_geki as u32,
+                n_katu: score.count_katu as u32,
+                total_score: score.total_score as u32,
+            },
+        };
+        let result = vanilla_performance::performance(difficulty.clone(), &play);
+        let pp = vanilla_performance::stored_value(result.pp());
 
         write_score_pp(score, pp as f64, scores_table, 0, ctx.clone(), run).await?;
     }

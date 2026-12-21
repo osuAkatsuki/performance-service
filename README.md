@@ -63,7 +63,7 @@ SERVICE_READINESS_TIMEOUT=60
 
 ## Production PP Recalculation
 
-The `deploy` component recalculates PP for all scores and updates user statistics. This uses the **same PP calculation algorithm** as live score submissions.
+The `deploy` component recalculates PP for all scores and updates user statistics. It uses the same calculators as live score submissions (see [PP Calculation Algorithm](#pp-calculation-algorithm)); vanilla scores are recalculated from their stored hit counts and total score.
 
 > **See [PRACTICAL_RECALC_GUIDE.md](PRACTICAL_RECALC_GUIDE.md) for step-by-step instructions on running a recalculation in production.**
 
@@ -321,7 +321,7 @@ Calculate PP for one or more scores.
 ]
 ```
 
-Or with hit counts instead of accuracy:
+Or with a play's hit counts, as score-service sends submitted plays. A request may carry both; each calculator takes the input it uses (see below). Vanilla needs all six hit fields to use them, otherwise it uses the accuracy:
 ```json
 [
   {
@@ -330,13 +330,19 @@ Or with hit counts instead of accuracy:
     "mode": 0,
     "mods": 0,
     "max_combo": 314,
+    "accuracy": 98.5,
     "count_300": 200,
     "count_100": 10,
     "count_50": 2,
-    "miss_count": 1
+    "count_geki": 40,
+    "count_katu": 5,
+    "miss_count": 1,
+    "total_score": 1234567
   }
 ]
 ```
+
+`count_geki` and `count_katu` are osu!stable's 320s and 200s in mania, and tiny droplet misses (`count_katu`) in catch. `total_score` is the play's osu!stable total score, from which vanilla osu!standard pp estimates slider breaks.
 
 **Response:**
 ```json
@@ -353,8 +359,9 @@ Or with hit counts instead of accuracy:
 
 ## PP Calculation Algorithm
 
-- **osu!std Relax**: Uses `akatsuki_pp_rs::osu_2019::OsuPP` (2019 algorithm)
-- **All other modes**: Uses `rosu-pp` via `beatmap.performance()`
+- **Vanilla** (no relax or autopilot), every mode: osu!'s live calculation, from the `vanilla-pp` crate (osuAkatsuki/akatsuki-pp-rs on the `upstream-pp-update` branch), in `usecases::vanilla_performance`. It uses a play's hit counts and total score when given all of them, otherwise its accuracy.
+- **osu!std Relax**: `akatsuki_pp_rs::osu_2019::OsuPP` (2019 algorithm), from the accuracy when given, otherwise the hit counts.
+- **Relax taiko/catch and Autopilot**: `akatsuki_pp_rs` via `beatmap.performance()`, from the accuracy when given, otherwise the hit counts.
 
 Total PP formula:
 ```
