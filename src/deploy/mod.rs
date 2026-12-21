@@ -716,7 +716,8 @@ impl DeployFilters {
                 Self::score_column(alias, "mods"),
                 mods_value
             ));
-        } else if let Some(neq_mods_value) = self.neq_mods_filter {
+        }
+        if let Some(neq_mods_value) = self.neq_mods_filter {
             conditions.push(format!(
                 "({} & {}) = 0",
                 Self::score_column(alias, "mods"),
