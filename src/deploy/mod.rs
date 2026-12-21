@@ -474,7 +474,7 @@ fn unix_time() -> anyhow::Result<i32> {
 }
 
 /// The beatmaps with scores the filters select, the one whose best selected score is worth the
-/// most first.
+/// most first. Without score filters, also the beatmaps with only a first place.
 async fn beatmaps_to_recalculate(
     scope: Scope,
     filters: &DeployFilters,
@@ -497,15 +497,36 @@ async fn beatmaps_to_recalculate(
         ("", String::new())
     };
 
+    // Without score filters every leaderboard is visited, including those whose first place
+    // outlived all their passed scores
+    let first_place_only = if score_conditions.is_empty() {
+        format!(
+            "UNION ALL
+            SELECT f.beatmap_md5, 0 AS top FROM scores_first f {join}
+            WHERE f.mode = ? AND f.rx = ? {beatmap_condition}"
+        )
+    } else {
+        String::new()
+    };
     let query = format!(
-        "SELECT s.beatmap_md5 FROM {table} s {join}
-        WHERE s.completed IN (2, 3) AND s.play_mode = ? {score_conditions} {beatmap_condition}
-        GROUP BY s.beatmap_md5
-        ORDER BY MAX(s.pp) DESC"
+        "SELECT beatmap_md5 FROM (
+            SELECT s.beatmap_md5, MAX(s.pp) AS top FROM {table} s {join}
+            WHERE s.completed IN (2, 3) AND s.play_mode = ? {score_conditions} {beatmap_condition}
+            GROUP BY s.beatmap_md5
+            {first_place_only}
+        ) beatmaps_to_recalculate
+        GROUP BY beatmap_md5
+        ORDER BY MAX(top) DESC"
     );
     let mut query = sqlx::query_as(&query).bind(scope.mode);
     if let Some(mapper) = &filters.mapper_filter {
         query = query.bind(format!("%({mapper})%"));
+    }
+    if score_conditions.is_empty() {
+        query = query.bind(scope.mode).bind(scope.rx);
+        if let Some(mapper) = &filters.mapper_filter {
+            query = query.bind(format!("%({mapper})%"));
+        }
     }
     let md5s: Vec<(String,)> = query
         .fetch_all(ctx.database.get().await?.deref_mut())
@@ -891,6 +912,7 @@ async fn preview_recalculation(deploy_args: &DeployArgs, ctx: Arc<Context>) -> a
             mode = scope.mode,
             rx = scope.rx,
             score_recalculation = !deploy_args.total_pp_only,
+            keep_pp = deploy_args.filters.keep_pp,
             total_pp_recalculation = deploy_args.total_pp,
             matching_scores = matching_scores,
             matching_beatmaps = matching_beatmaps;
@@ -910,7 +932,9 @@ async fn validate_dry_run_tracking(
     deploy_args: &DeployArgs,
     ctx: Arc<Context>,
 ) -> anyhow::Result<()> {
-    if !dry_run_plans_scores(deploy_args) {
+    // Keeping pp plans only status changes, too few to estimate from the scores; the limit on
+    // planned changes still applies as they are made
+    if !dry_run_plans_scores(deploy_args) || deploy_args.filters.keep_pp {
         return Ok(());
     }
 
@@ -949,9 +973,21 @@ struct DeployFilters {
     map_filter: Option<Vec<i32>>,
     pp_zero: bool,
     after_time: Option<i32>,
+    /// No score gets new pp: the run only chooses bests, ranked score, grades and first places
+    /// again, from the stored pp
+    keep_pp: bool,
 }
 
 impl DeployFilters {
+    /// SQL that is true for the scores the run gives new pp.
+    fn selection(&self, alias: Option<&str>) -> String {
+        if self.keep_pp {
+            "FALSE".to_owned()
+        } else {
+            format!("(TRUE {})", self.score_conditions(alias))
+        }
+    }
+
     fn score_column(alias: Option<&str>, column: &str) -> String {
         if let Some(alias) = alias {
             format!("{alias}.{column}")
@@ -1160,7 +1196,24 @@ fn deploy_args_from_env() -> anyhow::Result<DeployArgs> {
         .trim()
         == "1";
     let after_time = deploy_after_time_from_env()?;
+    let keep_pp = std::env::var("DEPLOY_KEEP_PP")
+        .unwrap_or_default()
+        .to_lowercase()
+        .trim()
+        == "1";
+    let total_pp_only = total_pp_only_str.to_lowercase().trim() == "1";
 
+    if keep_pp
+        && (mods_filter_str.is_some()
+            || neq_mods_filter_str.is_some()
+            || pp_zero
+            || after_time.is_some()
+            || total_pp_only)
+    {
+        return Err(anyhow!(
+            "DEPLOY_KEEP_PP gives no score new pp, so it can't be combined with the score filters (DEPLOY_MODS_FILTER, DEPLOY_NEQ_MODS_FILTER, DEPLOY_PP_ZERO, DEPLOY_AFTER_DATE/TIME) or DEPLOY_TOTAL_PP_ONLY"
+        ));
+    }
     if preview && dry_run {
         return Err(anyhow!(
             "DEPLOY_PREVIEW and DEPLOY_DRY_RUN cannot both be set"
@@ -1184,7 +1237,7 @@ fn deploy_args_from_env() -> anyhow::Result<DeployArgs> {
             .split(',')
             .map(|s| s.parse::<i32>().expect("failed to parse relax bits"))
             .collect::<Vec<_>>(),
-        total_pp_only: total_pp_only_str.to_lowercase().trim() == "1",
+        total_pp_only,
         total_pp: total_pp_str.to_lowercase().trim() == "1",
         preview,
         dry_run,
@@ -1204,6 +1257,7 @@ fn deploy_args_from_env() -> anyhow::Result<DeployArgs> {
             }),
             pp_zero,
             after_time,
+            keep_pp,
         },
     })
 }

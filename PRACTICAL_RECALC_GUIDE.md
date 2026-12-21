@@ -18,7 +18,9 @@ For each scope (a mode with vanilla, relax or autopilot), it:
    - the beatmap's first place is chosen again, on beatmaps with leaderboards: the best of a public
      player by score (vanilla) or pp (relax, autopilot), the earliest on a tie.
 
-   Only rows that change are written.
+   Only rows that change are written. Without score filters, every leaderboard of the scope is
+   visited, including those with a first place but no passed scores left, whose first place is
+   removed.
 
    A score whose new pp reaches the pp at which score-service would restrict its public player on
    submission (`pp_limits`, unless the player is exempt in `users.whitelist`), when its stored pp
@@ -136,6 +138,28 @@ docker compose run --rm --no-deps \
 With `DEPLOY_PP_ZERO=1`, only scores at 0 pp get new pp, but best scores and first places are
 chosen again on every beatmap that has one, since a repaired score can become either.
 
+### 5. Rebuild every leaderboard from stored pp
+
+`DEPLOY_KEEP_PP=1` gives no score new pp and reads no `.osu` files. It chooses bests, ranked score,
+grades and first places again on every leaderboard of the scopes, from the stored pp. This repairs
+leaderboards a run didn't visit, such as relax and autopilot ones without a 0 pp score, and drift
+from outside the recalculation, such as first places still held by restricted players. It runs at
+database speed and can be repeated at any time.
+
+```bash
+docker compose run --rm --no-deps \
+  -e APP_COMPONENT=deploy -e APP_ENV=production \
+  -e DEPLOY_MODES=0,1,2,3 -e DEPLOY_RELAX_BITS=0,1,2 \
+  -e DEPLOY_KEEP_PP=1 -e DEPLOY_TOTAL_PP=1 \
+  -e DEPLOY_PROGRESS_FILE=/recalc/leaderboards.progress \
+  -e DEPLOY_CHANGES_FILE=/recalc/leaderboards.changes.tsv \
+  -v /opt/akatsuki/recalc:/recalc \
+  performance-service-api 2>&1 | tee /opt/akatsuki/logs/recalc-leaderboards-$(date +%Y%m%d-%H%M%S).log
+```
+
+First places on beatmaps without a leaderboard (not ranked, approved, qualified or loved) are left
+as they are.
+
 ## From source
 
 Any machine that reaches MySQL, Redis and beatmaps-service can run it from a checkout, with the
@@ -198,6 +222,7 @@ player and pp; review them before or after the run.
 | `DEPLOY_OSU_DIR` | Folder of `<beatmap_id>.osu` files to read before beatmaps-service | `/osu-files` |
 | `DEPLOY_PROGRESS_FILE` | File of finished beatmaps, when, and the players they changed; a re-run skips the beatmaps and recalculates the players | `/recalc/vanilla.progress` |
 | `DEPLOY_CHANGES_FILE` | File every change is appended to, with old values | `/recalc/vanilla.changes.tsv` |
+| `DEPLOY_KEEP_PP` | `1` = give no score new pp; only choose bests, ranked score, grades and first places again from the stored pp. Can't be combined with the score filters or `DEPLOY_TOTAL_PP_ONLY` | `1` |
 | `DEPLOY_BEATMAP_CONCURRENCY` | Beatmaps recalculated at once (default 10) | `10` |
 | `DEPLOY_PLAYER_CONCURRENCY` | Players recalculated at once (default 20) | `20` |
 
