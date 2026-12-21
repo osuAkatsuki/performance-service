@@ -2223,6 +2223,7 @@ dependencies = [
  "redis",
  "reqwest",
  "rkyv",
+ "rosu-pp 4.0.1 (git+https://github.com/osuAkatsuki/akatsuki-pp-rs?rev=61bc5b4344034919d340021b22f0fcce4c89cbeb)",
  "rosu-pp 4.0.1 (git+https://github.com/infernalfire72/rosu-pp?rev=7bb3268161544c5447e0084703c32c8c6d6c2d0e)",
  "rosu-pp 4.0.1 (git+https://github.com/infernalfire72/rosu-pp?rev=ab89d750d62a42e47157e4810d576aa5ee915b1b)",
  "serde",
@@ -2715,6 +2716,15 @@ name = "rosu-mods"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cc58d42f8f2308b4b241de147827af84179d0a318de250495c7c5e47cb701cd9"
+
+[[package]]
+name = "rosu-pp"
+version = "4.0.1"
+source = "git+https://github.com/osuAkatsuki/akatsuki-pp-rs?rev=61bc5b4344034919d340021b22f0fcce4c89cbeb#61bc5b4344034919d340021b22f0fcce4c89cbeb"
+dependencies = [
+ "rosu-map",
+ "rosu-mods 0.4.1",
+]
 
 [[package]]
 name = "rosu-pp"
