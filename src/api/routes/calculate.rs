@@ -23,7 +23,11 @@ pub struct CalculateRequest {
     pub count_300: Option<i32>,
     pub count_100: Option<i32>,
     pub count_50: Option<i32>,
+    pub count_geki: Option<i32>,
+    pub count_katu: Option<i32>,
     pub miss_count: i32,
+    /// The play's osu!stable total score. Vanilla osu!standard pp estimates slider breaks from it.
+    pub total_score: Option<i32>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -169,7 +173,85 @@ async fn calculate_rosu_pp(
     })
 }
 
+async fn calculate_vanilla_pp(
+    request: &CalculateRequest,
+    context: Arc<Context>,
+) -> anyhow::Result<CalculateResponse> {
+    let beatmap_bytes =
+        usecases::beatmaps::fetch_beatmap_osu_file(request.beatmap_id, context).await?;
+
+    vanilla_performance(&beatmap_bytes, request)
+}
+
+/// Vanilla pp, as osu! computes it for stable scores.
+fn vanilla_performance(
+    beatmap_bytes: &[u8],
+    request: &CalculateRequest,
+) -> anyhow::Result<CalculateResponse> {
+    let beatmap = vanilla_pp::Beatmap::from_bytes(beatmap_bytes)?;
+
+    // Mods before the mode: converting to mania applies its key mods.
+    let mut calculate = beatmap
+        .performance()
+        .mods(request.mods as u32)
+        .try_mode(usecases::vanilla_pp::game_mode(request.mode)?)
+        .map_err(|_| {
+            anyhow!(
+                "failed to set mode {} for beatmap {}",
+                request.mode,
+                request.beatmap_id
+            )
+        })?
+        .lazer(false)
+        .combo(request.max_combo as u32)
+        .misses(request.miss_count as u32);
+
+    calculate = match request.accuracy {
+        Some(accuracy) => calculate.accuracy(accuracy as f64),
+        None => calculate
+            .n300(request.count_300.unwrap() as u32)
+            .n100(request.count_100.unwrap() as u32)
+            .n50(request.count_50.unwrap() as u32),
+    };
+    if let Some(count_geki) = request.count_geki {
+        calculate = calculate.n_geki(count_geki as u32);
+    }
+    if let Some(count_katu) = request.count_katu {
+        calculate = calculate.n_katu(count_katu as u32);
+    }
+    if let Some(total_score) = request.total_score {
+        calculate = calculate.legacy_total_score(total_score as u32);
+    }
+
+    let result = calculate.calculate();
+
+    let (ar, od) = match &result {
+        vanilla_pp::any::PerformanceAttributes::Osu(osu) => {
+            (osu.difficulty.ar as f32, osu.difficulty.od() as f32)
+        }
+        _ => (0.0, 0.0),
+    };
+
+    Ok(CalculateResponse {
+        stars: finite_or_zero(round(result.stars() as f32, 2), "star rating"),
+        pp: finite_or_zero(round(result.pp() as f32, 2), "pp"),
+        ar,
+        od,
+        max_combo: result.max_combo() as i32,
+    })
+}
+
+fn finite_or_zero(value: f32, name: &str) -> f32 {
+    if value.is_finite() {
+        value
+    } else {
+        log::warn!("Calculated {name} is infinite or NaN, setting to 0");
+        0.0
+    }
+}
+
 const RX: i32 = 1 << 7;
+const AP: i32 = 1 << 13;
 
 async fn calculate_play(
     Extension(ctx): Extension<Arc<Context>>,
@@ -193,8 +275,10 @@ async fn calculate_play(
 
         let raw_result = if request.mods & RX > 0 && request.mode == 0 {
             calculate_relax_pp(&request, ctx.clone()).await
-        } else {
+        } else if request.mods & (RX | AP) > 0 {
             calculate_rosu_pp(&request, ctx.clone()).await
+        } else {
+            calculate_vanilla_pp(&request, ctx.clone()).await
         };
 
         let result = match raw_result {
@@ -220,4 +304,49 @@ async fn calculate_play(
     }
 
     Ok(Json(results).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{vanilla_performance, CalculateRequest};
+
+    /// A small osu!standard map written for these tests: streams, jumps, sliders and a spinner.
+    const SYNTHETIC_MAP: &[u8] = include_bytes!("../../../tests/data/synthetic.osu");
+
+    const KEY_4: i32 = 1 << 15;
+
+    fn perfect_mania_play(mods: i32, max_combo: i32) -> CalculateRequest {
+        CalculateRequest {
+            beatmap_id: 0,
+            beatmap_md5: String::new(),
+            mode: 3,
+            mods,
+            max_combo,
+            accuracy: Some(100.0),
+            count_300: None,
+            count_100: None,
+            count_50: None,
+            count_geki: None,
+            count_katu: None,
+            miss_count: 0,
+            total_score: None,
+        }
+    }
+
+    // osu!'s values for these plays: osu-tools `simulate mania synthetic.osu -m CL [-m 4K]`.
+    #[test]
+    fn converts_take_their_key_mod() {
+        let four_keys =
+            vanilla_performance(SYNTHETIC_MAP, &perfect_mania_play(KEY_4, 153)).unwrap();
+        assert_eq!(
+            (four_keys.stars, four_keys.pp, four_keys.max_combo),
+            (2.52, 53.96, 153)
+        );
+
+        let default_keys = vanilla_performance(SYNTHETIC_MAP, &perfect_mania_play(0, 213)).unwrap();
+        assert_eq!(
+            (default_keys.stars, default_keys.pp, default_keys.max_combo),
+            (3.25, 97.35, 213)
+        );
+    }
 }

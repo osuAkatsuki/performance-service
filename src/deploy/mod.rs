@@ -27,6 +27,19 @@ struct LightweightScore {
 
     #[sqlx(rename = "misses_count")]
     pub count_misses: i32,
+
+    #[sqlx(rename = "300_count")]
+    pub count_300: i32,
+    #[sqlx(rename = "100_count")]
+    pub count_100: i32,
+    #[sqlx(rename = "50_count")]
+    pub count_50: i32,
+    #[sqlx(rename = "gekis_count")]
+    pub count_geki: i32,
+    #[sqlx(rename = "katus_count")]
+    pub count_katu: i32,
+    #[sqlx(rename = "score")]
+    pub total_score: i32,
 }
 
 #[derive(Clone, sqlx::FromRow)]
@@ -315,6 +328,59 @@ async fn recalculate_scores(
     Ok(())
 }
 
+/// Vanilla pp for scores with the same mods, as osu! computes it for stable scores.
+async fn recalculate_vanilla_scores(
+    scores: Vec<LightweightScore>,
+    scores_table: &str,
+    beatmap: &vanilla_pp::Beatmap,
+    ctx: Arc<Context>,
+    run: &RecalculationRun,
+) -> anyhow::Result<()> {
+    let first_score = &scores[0];
+
+    // Mods before the mode: converting to mania applies its key mods.
+    let difficulty_attributes = beatmap
+        .performance()
+        .mods(first_score.mods as u32)
+        .try_mode(usecases::vanilla_pp::game_mode(first_score.play_mode)?)
+        .map_err(|_| {
+            anyhow!(
+                "failed to set mode {} for beatmap {}",
+                first_score.play_mode,
+                first_score.beatmap_id
+            )
+        })?
+        .lazer(false)
+        .calculate()
+        .difficulty_attributes();
+
+    for score in &scores {
+        let result = difficulty_attributes
+            .clone()
+            .performance()
+            .mods(score.mods as u32)
+            .lazer(false)
+            .combo(score.max_combo as u32)
+            .n300(score.count_300 as u32)
+            .n100(score.count_100 as u32)
+            .n50(score.count_50 as u32)
+            .n_geki(score.count_geki as u32)
+            .n_katu(score.count_katu as u32)
+            .misses(score.count_misses as u32)
+            .legacy_total_score(score.total_score as u32)
+            .calculate();
+
+        let mut pp = round(result.pp() as f32, 2);
+        if pp.is_infinite() || pp.is_nan() {
+            pp = 0.0;
+        }
+
+        write_score_pp(score, pp as f64, scores_table, 0, ctx.clone(), run).await?;
+    }
+
+    Ok(())
+}
+
 async fn recalculate_beatmap(
     beatmap_md5: String,
     scores_table: &str,
@@ -327,7 +393,7 @@ async fn recalculate_beatmap(
     let score_conditions = filters.score_conditions(Some("s"));
 
     let scores: Vec<LightweightScore> = sqlx::query_as(&format!(
-        "SELECT s.id, s.userid, s.beatmap_md5, s.mods, s.max_combo, s.play_mode, b.beatmap_id, s.pp, s.accuracy, s.completed, s.misses_count
+        "SELECT s.id, s.userid, s.beatmap_md5, s.mods, s.max_combo, s.play_mode, b.beatmap_id, s.pp, s.accuracy, s.completed, s.misses_count, s.300_count, s.100_count, s.50_count, s.gekis_count, s.katus_count, s.score
         FROM {} s
         INNER JOIN
             beatmaps b
@@ -364,27 +430,39 @@ async fn recalculate_beatmap(
                 )
             })?;
 
-    let beatmap = Beatmap::from_bytes(&beatmap_bytes).with_context(|| {
+    let parse_error = || {
         format!(
             "failed to parse .osu for beatmap_id={} beatmap_md5={}",
             base_score.beatmap_id, base_score.beatmap_md5
         )
-    })?;
+    };
 
-    for (mods, mod_scores) in grouped_scores {
-        if mode == 0 && rx == 1 {
-            recalculate_relax_scores(
-                mod_scores,
-                mods,
-                scores_table,
-                &beatmap,
-                ctx.clone(),
-                rx,
-                &run,
-            )
-            .await?;
-        } else {
-            recalculate_scores(mod_scores, scores_table, &beatmap, ctx.clone(), rx, &run).await?;
+    if rx == 0 {
+        let beatmap = vanilla_pp::Beatmap::from_bytes(&beatmap_bytes).with_context(parse_error)?;
+
+        for mod_scores in grouped_scores.into_values() {
+            recalculate_vanilla_scores(mod_scores, scores_table, &beatmap, ctx.clone(), &run)
+                .await?;
+        }
+    } else {
+        let beatmap = Beatmap::from_bytes(&beatmap_bytes).with_context(parse_error)?;
+
+        for (mods, mod_scores) in grouped_scores {
+            if mode == 0 && rx == 1 {
+                recalculate_relax_scores(
+                    mod_scores,
+                    mods,
+                    scores_table,
+                    &beatmap,
+                    ctx.clone(),
+                    rx,
+                    &run,
+                )
+                .await?;
+            } else {
+                recalculate_scores(mod_scores, scores_table, &beatmap, ctx.clone(), rx, &run)
+                    .await?;
+            }
         }
     }
 
@@ -774,7 +852,7 @@ async fn recalculate_user(
     let (scores, score_count) = if run.dry_run {
         let mut scores: Vec<LightweightScore> = sqlx::query_as(
             &format!(
-                "SELECT s.id, s.userid, s.beatmap_md5, s.mods, s.max_combo, s.play_mode, b.beatmap_id, s.pp, s.accuracy, s.completed, s.misses_count
+                "SELECT s.id, s.userid, s.beatmap_md5, s.mods, s.max_combo, s.play_mode, b.beatmap_id, s.pp, s.accuracy, s.completed, s.misses_count, s.300_count, s.100_count, s.50_count, s.gekis_count, s.katus_count, s.score
                 FROM {} s
                 INNER JOIN
                     beatmaps b
@@ -815,7 +893,7 @@ async fn recalculate_user(
     } else {
         let scores: Vec<LightweightScore> = sqlx::query_as(
             &format!(
-                "SELECT s.id, s.userid, s.beatmap_md5, s.mods, s.max_combo, s.play_mode, b.beatmap_id, s.pp, s.accuracy, s.completed, s.misses_count
+                "SELECT s.id, s.userid, s.beatmap_md5, s.mods, s.max_combo, s.play_mode, b.beatmap_id, s.pp, s.accuracy, s.completed, s.misses_count, s.300_count, s.100_count, s.50_count, s.gekis_count, s.katus_count, s.score
                 FROM {} s
                 INNER JOIN
                     beatmaps b
