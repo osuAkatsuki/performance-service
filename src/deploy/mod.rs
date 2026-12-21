@@ -24,9 +24,13 @@ use beatmap::{BeatmapOutcome, BeatmapScore, FirstPlaceChange};
 use osu_files::OsuFiles;
 
 const MAX_DRY_RUN_TRACKED_SCORE_PPS: i64 = 100_000;
-/// Beatmaps that got new scores while their scope was recalculated are recalculated again, until
-/// none did or this many passes ran.
-const MAX_CATCH_UP_PASSES: usize = 3;
+/// Beatmaps that may have raced a submission are recalculated again, until none did or this many
+/// passes ran.
+const MAX_CATCH_UP_PASSES: usize = 5;
+/// How far a racing submission's stored time can be from its beatmap's recalculation: score-service
+/// stores the time it inserts the score, after reading the player's best and before writing the
+/// first place.
+const RACE_MARGIN_SECONDS: i32 = 30;
 const PROGRESS_LOG_INTERVAL: usize = 1000;
 
 /// A game mode with relax, autopilot or neither: a scores table and its stats.
@@ -203,9 +207,27 @@ impl ChangeLog {
     }
 }
 
-/// The beatmaps a run finished, so that a stopped run can resume where it was.
+/// When a beatmap's recalculation started and committed, in Unix seconds.
+#[derive(Clone, Copy, Debug)]
+struct Window {
+    started: i32,
+    finished: i32,
+}
+
+impl Window {
+    /// Whether a score stored at this time may have been submitted while the beatmap was
+    /// recalculated, so that one of the two wrote from a stale read: two bests, or a stale first
+    /// place.
+    fn may_have_raced(self, score_time: i32) -> bool {
+        score_time >= self.started - RACE_MARGIN_SECONDS
+            && score_time <= self.finished + RACE_MARGIN_SECONDS
+    }
+}
+
+/// The beatmaps a run finished and when, so that a stopped run can resume where it was and still
+/// catch up with submissions that raced the beatmaps it finished.
 struct Progress {
-    done: HashSet<String>,
+    done: HashMap<(i32, i32), HashMap<String, Window>>,
     file: Option<Mutex<std::fs::File>>,
 }
 
@@ -213,16 +235,34 @@ impl Progress {
     fn open(path: Option<&PathBuf>) -> anyhow::Result<Self> {
         let Some(path) = path else {
             return Ok(Self {
-                done: HashSet::new(),
+                done: HashMap::new(),
                 file: None,
             });
         };
 
-        let done = match std::fs::read_to_string(path) {
-            Ok(text) => text.lines().map(str::to_owned).collect(),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashSet::new(),
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(e) => return Err(e.into()),
         };
+        let mut done: HashMap<(i32, i32), HashMap<String, Window>> = HashMap::new();
+        for (number, line) in text.lines().enumerate() {
+            let fields: Vec<&str> = line.split(' ').collect();
+            let [mode, rx, beatmap_md5, started, finished] = fields[..] else {
+                anyhow::bail!(
+                    "{}:{}: expected `mode rx beatmap_md5 started finished`, got {line:?}",
+                    path.display(),
+                    number + 1
+                );
+            };
+            let window = Window {
+                started: started.parse()?,
+                finished: finished.parse()?,
+            };
+            done.entry((mode.parse()?, rx.parse()?))
+                .or_default()
+                .insert(beatmap_md5.to_owned(), window);
+        }
         let file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -233,17 +273,29 @@ impl Progress {
         })
     }
 
-    fn key(scope: Scope, beatmap_md5: &str) -> String {
-        format!("{} {} {beatmap_md5}", scope.mode, scope.rx)
+    /// The beatmaps of a scope that earlier runs finished, and when.
+    fn done(&self, scope: Scope) -> HashMap<String, Window> {
+        self.done
+            .get(&(scope.mode, scope.rx))
+            .cloned()
+            .unwrap_or_default()
     }
 
-    fn is_done(&self, scope: Scope, beatmap_md5: &str) -> bool {
-        self.done.contains(&Self::key(scope, beatmap_md5))
-    }
-
-    async fn mark_done(&self, scope: Scope, beatmap_md5: &str) -> anyhow::Result<()> {
+    async fn mark_done(
+        &self,
+        scope: Scope,
+        beatmap_md5: &str,
+        window: Window,
+    ) -> anyhow::Result<()> {
         if let Some(file) = &self.file {
-            writeln!(file.lock().await, "{}", Self::key(scope, beatmap_md5))?;
+            writeln!(
+                file.lock().await,
+                "{} {} {beatmap_md5} {} {}",
+                scope.mode,
+                scope.rx,
+                window.started,
+                window.finished
+            )?;
         }
         Ok(())
     }
@@ -326,21 +378,53 @@ async fn beatmaps_to_recalculate(
 }
 
 /// The beatmaps that got passed scores since the given time.
-async fn beatmaps_with_scores_since(
+/// Sleeps until `time` is more than RACE_MARGIN_SECONDS ago, so every write of a submission stored
+/// at `time` has happened.
+async fn wait_out_race_margin(time: i32) -> anyhow::Result<()> {
+    let seconds = time + RACE_MARGIN_SECONDS + 1 - unix_time()?;
+    if let Ok(seconds) = u64::try_from(seconds) {
+        tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
+    }
+    Ok(())
+}
+
+/// The recalculated beatmaps with a passed score stored while they were recalculated. Returns once
+/// every write of those submissions has happened, so recalculating the beatmaps again reads them.
+async fn beatmaps_that_may_have_raced(
     scope: Scope,
-    since: i32,
+    windows: &HashMap<String, Window>,
     ctx: Arc<Context>,
-) -> anyhow::Result<HashSet<String>> {
-    let md5s: Vec<(String,)> = sqlx::query_as(&format!(
-        "SELECT DISTINCT beatmap_md5 FROM {} WHERE completed IN (2, 3) AND time >= ? AND play_mode = ?",
+) -> anyhow::Result<Vec<String>> {
+    let (Some(earliest), Some(latest)) = (
+        windows.values().map(|window| window.started).min(),
+        windows.values().map(|window| window.finished).max(),
+    ) else {
+        return Ok(Vec::new());
+    };
+    wait_out_race_margin(latest).await?;
+    let scores: Vec<(String, i32)> = sqlx::query_as(&format!(
+        "SELECT beatmap_md5, time FROM {} WHERE completed IN (2, 3) AND time BETWEEN ? AND ? AND play_mode = ?",
         scope.scores_table()
     ))
-    .bind(since)
+    .bind(earliest - RACE_MARGIN_SECONDS)
+    .bind(latest + RACE_MARGIN_SECONDS)
     .bind(scope.mode)
     .fetch_all(ctx.database.get().await?.deref_mut())
     .await?;
 
-    Ok(md5s.into_iter().map(|(md5,)| md5).collect())
+    let raced: Vec<(String, i32)> = scores
+        .into_iter()
+        .filter(|(md5, time)| {
+            windows
+                .get(md5)
+                .is_some_and(|window| window.may_have_raced(*time))
+        })
+        .collect();
+    if let Some(latest_racing_score) = raced.iter().map(|(_, time)| *time).max() {
+        wait_out_race_margin(latest_racing_score).await?;
+    }
+    let md5s: HashSet<String> = raced.into_iter().map(|(md5, _)| md5).collect();
+    Ok(md5s.into_iter().collect())
 }
 
 async fn recalculate_beatmaps(
@@ -351,8 +435,9 @@ async fn recalculate_beatmaps(
     ctx: Arc<Context>,
     run: Arc<RecalculationRun>,
     totals: &mut ScopeTotals,
-) {
+) -> HashMap<String, Window> {
     let total = md5s.len();
+    let mut windows = HashMap::new();
     let started = Instant::now();
     let filters = Arc::new(deploy_args.filters.clone());
 
@@ -360,24 +445,32 @@ async fn recalculate_beatmaps(
         .map(|md5| {
             let (ctx, run, filters) = (ctx.clone(), run.clone(), filters.clone());
             async move {
-                let outcome =
-                    tokio::spawn({
+                let result = async {
+                    let started = unix_time()?;
+                    let outcome = tokio::spawn({
                         let md5 = md5.clone();
                         async move {
                             beatmap::recalculate_beatmap(&md5, scope, &filters, ctx, &run).await
                         }
                     })
-                    .await;
-                (md5, outcome)
+                    .await??;
+                    let window = Window {
+                        started,
+                        finished: unix_time()?,
+                    };
+                    anyhow::Ok((outcome, window))
+                }
+                .await;
+                (md5, result)
             }
         })
         .buffer_unordered(deploy_args.options.beatmap_concurrency.max(1));
 
     let mut processed = 0;
-    while let Some((md5, outcome)) = outcomes.next().await {
+    while let Some((md5, result)) = outcomes.next().await {
         processed += 1;
-        match outcome {
-            Ok(Ok(outcome)) => {
+        match result {
+            Ok((outcome, window)) => {
                 if outcome.changed_pp + outcome.changed_statuses > 0 || outcome.changed_first_place
                 {
                     log::info!(
@@ -395,18 +488,15 @@ async fn recalculate_beatmaps(
                 }
                 totals.add(outcome);
                 if let Some(progress) = progress {
-                    if let Err(e) = progress.mark_done(scope, &md5).await {
+                    if let Err(e) = progress.mark_done(scope, &md5, window).await {
                         log::error!(error = e.to_string(); "Recording progress failed");
                     }
                 }
-            }
-            Ok(Err(e)) => {
-                log::error!(beatmap_md5 = md5.as_str(), mode = scope.mode, rx = scope.rx, error = format!("{e:#}"); "Recalculating beatmap failed");
-                totals.failed.push((md5, format!("{e:#}")));
+                windows.insert(md5, window);
             }
             Err(e) => {
-                log::error!(beatmap_md5 = md5.as_str(), mode = scope.mode, rx = scope.rx, error = e.to_string(); "Recalculating beatmap panicked");
-                totals.failed.push((md5, e.to_string()));
+                log::error!(beatmap_md5 = md5.as_str(), mode = scope.mode, rx = scope.rx, error = format!("{e:#}"); "Recalculating beatmap failed");
+                totals.failed.push((md5, format!("{e:#}")));
             }
         }
 
@@ -429,6 +519,7 @@ async fn recalculate_beatmaps(
             );
         }
     }
+    windows
 }
 
 async fn recalculate_players(
@@ -504,12 +595,12 @@ pub async fn serve(context: Context) -> anyhow::Result<()> {
         let mut totals = ScopeTotals::default();
 
         if !deploy_args.total_pp_only {
-            let started = unix_time()?;
             let all_md5s =
                 beatmaps_to_recalculate(scope, &deploy_args.filters, ctx.clone()).await?;
+            let mut windows = progress.done(scope);
             let todo: Vec<String> = all_md5s
                 .iter()
-                .filter(|md5| !progress.is_done(scope, md5))
+                .filter(|md5| !windows.contains_key(*md5))
                 .cloned()
                 .collect();
             log::info!(
@@ -520,36 +611,35 @@ pub async fn serve(context: Context) -> anyhow::Result<()> {
                 dry_run = run.dry_run;
                 "Starting beatmap recalculation",
             );
-            recalculate_beatmaps(
-                scope,
-                todo,
-                &deploy_args,
-                Some(&progress),
-                ctx.clone(),
-                run.clone(),
-                &mut totals,
-            )
-            .await;
-
-            // Players kept submitting scores, and a submission between reading a beatmap and
-            // writing it can leave it with two bests or a stale first place. Those beatmaps are
-            // recalculated again from what is stored now.
-            let scope_md5s: HashSet<String> = all_md5s.into_iter().collect();
-            let mut since = started;
-            for pass in 1..=MAX_CATCH_UP_PASSES {
-                let pass_started = unix_time()?;
-                let md5s: Vec<String> = beatmaps_with_scores_since(scope, since, ctx.clone())
-                    .await?
-                    .into_iter()
-                    .filter(|md5| scope_md5s.contains(md5))
-                    .collect();
-                log::info!(mode = scope.mode, rx = scope.rx, pass = pass, beatmaps = md5s.len(); "Catching up with new scores");
-                if md5s.is_empty() {
-                    break;
-                }
+            windows.extend(
                 recalculate_beatmaps(
                     scope,
-                    md5s,
+                    todo,
+                    &deploy_args,
+                    Some(&progress),
+                    ctx.clone(),
+                    run.clone(),
+                    &mut totals,
+                )
+                .await,
+            );
+
+            // Players kept submitting scores, and a submission that raced a beatmap's
+            // recalculation can leave it with two bests or a stale first place. Those beatmaps are
+            // recalculated again from what is stored now. A dry run writes nothing to race.
+            let mut raced = if run.dry_run {
+                Vec::new()
+            } else {
+                beatmaps_that_may_have_raced(scope, &windows, ctx.clone()).await?
+            };
+            for pass in 1..=MAX_CATCH_UP_PASSES {
+                if raced.is_empty() {
+                    break;
+                }
+                log::info!(mode = scope.mode, rx = scope.rx, pass = pass, beatmaps = raced.len(); "Recalculating beatmaps that may have raced a submission");
+                let windows = recalculate_beatmaps(
+                    scope,
+                    raced,
                     &deploy_args,
                     None,
                     ctx.clone(),
@@ -557,7 +647,13 @@ pub async fn serve(context: Context) -> anyhow::Result<()> {
                     &mut totals,
                 )
                 .await;
-                since = pass_started;
+                raced = beatmaps_that_may_have_raced(scope, &windows, ctx.clone()).await?;
+            }
+            for md5 in raced {
+                log::error!(beatmap_md5 = md5.as_str(), mode = scope.mode, rx = scope.rx, passes = MAX_CATCH_UP_PASSES; "Beatmap may still have raced a submission");
+                totals
+                    .failed
+                    .push((md5, "may still have raced a submission".to_owned()));
             }
 
             failed_beatmaps += totals.failed.len();

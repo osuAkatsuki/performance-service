@@ -18,9 +18,10 @@ For each scope (a mode with vanilla, relax or autopilot), it:
      player by score (vanilla) or pp (relax, autopilot), the earliest on a tie.
 
    Only rows that change are written.
-2. **Catches up** with scores players submitted meanwhile: beatmaps that got new scores during the
-   scope are recalculated again, up to 3 passes, so a submission that raced the recalculation of
-   its beatmap cannot leave two bests or a stale first place.
+2. **Catches up** with submissions that raced it. A score submitted while its beatmap was being
+   recalculated could leave two bests or a stale first place, so every beatmap with a score stored
+   within 30 seconds of its recalculation is recalculated again, after those 30 seconds have
+   passed, until none is left (at most 5 passes). This adds about a minute per scope.
 3. **Recalculates the stats of every player whose scores changed** (with `DEPLOY_TOTAL_PP=1`):
    total pp and average accuracy as score-service computes them, their Redis leaderboard places
    (public players with a ranked score in the last 60 days), and a cached stats refresh.
@@ -146,10 +147,15 @@ finished`.
 - **A beatmap or player fails:** the run logs the error, carries on, and exits with an error at the
   end. `Beatmap recalculation finished` lists the failed beatmaps' md5s. Re-running with the same
   `DEPLOY_PROGRESS_FILE` retries only them and the beatmaps not yet done.
-- **The run stops:** re-run the same command. Beatmaps in the progress file are skipped.
+- **The run stops:** re-run the same command. Beatmaps in the progress file are skipped, but are
+  still checked for submissions that raced them, from the times the progress file keeps.
+- **A beatmap may still have raced a submission** after 5 catch-up passes: it is logged and counted
+  as failed. It is already in the progress file, so recalculate it on its own:
+  `DEPLOY_MAP_FILTER=<beatmap_id>` without `DEPLOY_PROGRESS_FILE`.
 - **Undoing a run:** the changes file has one tab-separated line per change, with the old value:
   `pp <table> <score_id> <old> <new>`, `completed <table> <score_id> <old> <new>`, and
-  `first_place <beatmap_md5> <mode> <rx> <old_score_id> <old_user_id> <new_score_id> <new_user_id>`.
+  `first_place <beatmap_md5> <mode> <rx> <old_score_id> <old_user_id> <new_score_id> <new_user_id>`,
+  with `-` for a first place that didn't exist.
   Restore the old values from it, then re-aggregate player stats with `DEPLOY_TOTAL_PP_ONLY=1`.
 - **Player stats only:** `DEPLOY_TOTAL_PP_ONLY=1 DEPLOY_TOTAL_PP=1` recalculates the stats of every
   player with a score the filters select, from the stored score pp.
@@ -172,7 +178,7 @@ finished`.
 | `DEPLOY_AFTER_DATE` | Only scores submitted on/after a UTC date get new pp | `2026-07-01` |
 | `DEPLOY_AFTER_TIME` | Only scores submitted on/after a Unix timestamp get new pp | `1782864000` |
 | `DEPLOY_OSU_DIR` | Folder of `<beatmap_id>.osu` files to read before beatmaps-service | `/osu-files` |
-| `DEPLOY_PROGRESS_FILE` | File of finished beatmaps; a re-run skips them | `/recalc/vanilla.progress` |
+| `DEPLOY_PROGRESS_FILE` | File of finished beatmaps and when; a re-run skips them | `/recalc/vanilla.progress` |
 | `DEPLOY_CHANGES_FILE` | File every change is appended to, with old values | `/recalc/vanilla.changes.tsv` |
 | `DEPLOY_BEATMAP_CONCURRENCY` | Beatmaps recalculated at once (default 10) | `10` |
 | `DEPLOY_PLAYER_CONCURRENCY` | Players recalculated at once (default 20) | `20` |
