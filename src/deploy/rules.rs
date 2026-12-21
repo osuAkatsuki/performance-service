@@ -1,6 +1,11 @@
 //! score-service's rules for a player's best score on a beatmap, a beatmap's first place, grades
 //! and a player's total pp. The recalculation applies the same rules, so that the next submission
 //! changes nothing it did not cause.
+//!
+//! Copied from osuAkatsuki/score-service-rs at a889166, which owns them: personal bests and first
+//! places in `src/usecases/scores.rs` and `src/repositories/scores.rs`, accuracy and grades in
+//! `src/entities/accuracy.rs`, leaderboard statuses in `src/models/beatmaps.rs`, and total pp in
+//! `src/usecases/stats.rs`. A change to one of them there needs the same change here.
 
 use std::cmp::Ordering;
 

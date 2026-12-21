@@ -20,16 +20,17 @@ use futures::StreamExt;
 use tokio::sync::Mutex;
 
 use crate::context::Context;
-use beatmap::{BeatmapOutcome, BeatmapScore, FirstPlaceChange};
+use beatmap::{BeatmapOutcome, Change, FirstPlace, FirstPlaceChange, StatsChange};
 use osu_files::OsuFiles;
 
-const MAX_DRY_RUN_TRACKED_SCORE_PPS: i64 = 100_000;
+const MAX_DRY_RUN_PLANNED_SCORES: i64 = 100_000;
 /// Beatmaps that may have raced a submission are recalculated again, until none did or this many
 /// passes ran.
 const MAX_CATCH_UP_PASSES: usize = 5;
 /// How far a racing submission's stored time can be from its beatmap's recalculation: score-service
 /// stores the time it inserts the score, after reading the player's best and before writing the
-/// first place.
+/// first place, with a few database queries between them (score-service-rs a889166,
+/// `src/usecases/scores.rs`). 30 seconds leaves a wide margin over those.
 const RACE_MARGIN_SECONDS: i32 = 30;
 const PROGRESS_LOG_INTERVAL: usize = 1000;
 
@@ -133,10 +134,9 @@ impl RecalculationRun {
         };
 
         let mut planned = planned.lock().await;
-        if planned.len() as i64 >= MAX_DRY_RUN_TRACKED_SCORE_PPS && !planned.contains_key(&score_id)
-        {
+        if planned.len() as i64 >= MAX_DRY_RUN_PLANNED_SCORES && !planned.contains_key(&score_id) {
             return Err(anyhow!(
-                "the dry run would keep more than {MAX_DRY_RUN_TRACKED_SCORE_PPS} planned changes; narrow the filters or dry-run without DEPLOY_TOTAL_PP"
+                "the dry run would keep more than {MAX_DRY_RUN_PLANNED_SCORES} planned changes; narrow the filters or dry-run without DEPLOY_TOTAL_PP"
             ));
         }
         update(planned.entry(score_id).or_default());
@@ -176,21 +176,33 @@ impl ChangeLog {
         &self,
         scope: Scope,
         beatmap_md5: &str,
-        pp_changes: &[(i64, f32, f32)],
-        status_changes: &[(i64, i32, i32)],
+        pp_changes: &[Change<f32>],
+        status_changes: &[Change<i32>],
+        stats_changes: &[StatsChange],
         first_place_change: Option<&FirstPlaceChange>,
     ) -> anyhow::Result<()> {
         let table = scope.scores_table();
         let mut file = self.file.lock().await;
-        for (id, old, new) in pp_changes {
-            writeln!(file, "pp\t{table}\t{id}\t{old}\t{new}")?;
+        for Change { score_id, old, new } in pp_changes {
+            writeln!(file, "pp\t{table}\t{score_id}\t{old}\t{new}")?;
         }
-        for (id, old, new) in status_changes {
-            writeln!(file, "completed\t{table}\t{id}\t{old}\t{new}")?;
+        for Change { score_id, old, new } in status_changes {
+            writeln!(file, "completed\t{table}\t{score_id}\t{old}\t{new}")?;
+        }
+        for change in stats_changes {
+            writeln!(
+                file,
+                "stats\t{}\t{}\t{}\t{}\t{}",
+                scope.stats_mode(),
+                change.user_id,
+                change.ranked_score,
+                change.old_grade.column(),
+                change.new_grade.column(),
+            )?;
         }
         if let Some(change) = first_place_change {
-            let id = |holder: Option<(i64, i32)>| match holder {
-                Some((score_id, user_id)) => format!("{score_id}\t{user_id}"),
+            let holder = |first_place: Option<FirstPlace>| match first_place {
+                Some(FirstPlace { score_id, user_id }) => format!("{score_id}\t{user_id}"),
                 None => "-\t-".to_owned(),
             };
             writeln!(
@@ -198,8 +210,8 @@ impl ChangeLog {
                 "first_place\t{beatmap_md5}\t{}\t{}\t{}\t{}",
                 scope.mode,
                 scope.rx,
-                id(change.old),
-                id(change.new),
+                holder(change.old),
+                holder(change.new),
             )?;
         }
         file.flush()?;
@@ -224,11 +236,18 @@ impl Window {
     }
 }
 
-/// The beatmaps a run finished and when, so that a stopped run can resume where it was and still
-/// catch up with submissions that raced the beatmaps it finished.
+/// The beatmaps a run finished, when, and the players whose scores they changed, so that a stopped
+/// run can resume where it was, still catch up with submissions that raced the beatmaps it
+/// finished, and recalculate those players.
 struct Progress {
-    done: HashMap<(i32, i32), HashMap<String, Window>>,
+    done: HashMap<(i32, i32), ScopeProgress>,
     file: Option<Mutex<std::fs::File>>,
+}
+
+#[derive(Clone, Default)]
+struct ScopeProgress {
+    windows: HashMap<String, Window>,
+    affected_users: HashSet<i32>,
 }
 
 impl Progress {
@@ -245,23 +264,29 @@ impl Progress {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(e) => return Err(e.into()),
         };
-        let mut done: HashMap<(i32, i32), HashMap<String, Window>> = HashMap::new();
+        let mut done: HashMap<(i32, i32), ScopeProgress> = HashMap::new();
         for (number, line) in text.lines().enumerate() {
             let fields: Vec<&str> = line.split(' ').collect();
-            let [mode, rx, beatmap_md5, started, finished] = fields[..] else {
+            let [mode, rx, beatmap_md5, started, finished, users] = fields[..] else {
                 anyhow::bail!(
-                    "{}:{}: expected `mode rx beatmap_md5 started finished`, got {line:?}",
+                    "{}:{}: expected `mode rx beatmap_md5 started finished user_ids`, got {line:?}",
                     path.display(),
                     number + 1
                 );
             };
-            let window = Window {
-                started: started.parse()?,
-                finished: finished.parse()?,
-            };
-            done.entry((mode.parse()?, rx.parse()?))
-                .or_default()
-                .insert(beatmap_md5.to_owned(), window);
+            let scope = done.entry((mode.parse()?, rx.parse()?)).or_default();
+            scope.windows.insert(
+                beatmap_md5.to_owned(),
+                Window {
+                    started: started.parse()?,
+                    finished: finished.parse()?,
+                },
+            );
+            if users != "-" {
+                for user_id in users.split(',') {
+                    scope.affected_users.insert(user_id.parse()?);
+                }
+            }
         }
         let file = std::fs::OpenOptions::new()
             .create(true)
@@ -273,8 +298,8 @@ impl Progress {
         })
     }
 
-    /// The beatmaps of a scope that earlier runs finished, and when.
-    fn done(&self, scope: Scope) -> HashMap<String, Window> {
+    /// What earlier runs did in a scope.
+    fn done(&self, scope: Scope) -> ScopeProgress {
         self.done
             .get(&(scope.mode, scope.rx))
             .cloned()
@@ -286,17 +311,25 @@ impl Progress {
         scope: Scope,
         beatmap_md5: &str,
         window: Window,
+        affected_users: &[i32],
     ) -> anyhow::Result<()> {
-        if let Some(file) = &self.file {
-            writeln!(
-                file.lock().await,
-                "{} {} {beatmap_md5} {} {}",
-                scope.mode,
-                scope.rx,
-                window.started,
-                window.finished
-            )?;
-        }
+        let Some(file) = &self.file else {
+            return Ok(());
+        };
+        let users = if affected_users.is_empty() {
+            "-".to_owned()
+        } else {
+            let ids: Vec<String> = affected_users.iter().map(i32::to_string).collect();
+            ids.join(",")
+        };
+        writeln!(
+            file.lock().await,
+            "{} {} {beatmap_md5} {} {} {users}",
+            scope.mode,
+            scope.rx,
+            window.started,
+            window.finished
+        )?;
         Ok(())
     }
 }
@@ -312,6 +345,7 @@ struct ScopeTotals {
     inconsistent_bests: usize,
     changed_first_places: usize,
     first_place_conflicts: usize,
+    unknown_beatmaps: usize,
     failed: Vec<(String, String)>,
 }
 
@@ -326,6 +360,7 @@ impl ScopeTotals {
         self.inconsistent_bests += outcome.inconsistent_bests;
         self.changed_first_places += usize::from(outcome.changed_first_place);
         self.first_place_conflicts += usize::from(outcome.first_place_conflict);
+        self.unknown_beatmaps += usize::from(outcome.unknown_beatmap);
     }
 }
 
@@ -377,7 +412,6 @@ async fn beatmaps_to_recalculate(
     Ok(md5s.into_iter().map(|(md5,)| md5).collect())
 }
 
-/// The beatmaps that got passed scores since the given time.
 /// Sleeps until `time` is more than RACE_MARGIN_SECONDS ago, so every write of a submission stored
 /// at `time` has happened.
 async fn wait_out_race_margin(time: i32) -> anyhow::Result<()> {
@@ -431,7 +465,7 @@ async fn recalculate_beatmaps(
     scope: Scope,
     md5s: Vec<String>,
     deploy_args: &DeployArgs,
-    progress: Option<&Progress>,
+    progress: &Progress,
     ctx: Arc<Context>,
     run: Arc<RecalculationRun>,
     totals: &mut ScopeTotals,
@@ -486,12 +520,13 @@ async fn recalculate_beatmaps(
                         "Recalculated beatmap",
                     );
                 }
-                totals.add(outcome);
-                if let Some(progress) = progress {
-                    if let Err(e) = progress.mark_done(scope, &md5, window).await {
-                        log::error!(error = e.to_string(); "Recording progress failed");
-                    }
+                if let Err(e) = progress
+                    .mark_done(scope, &md5, window, &outcome.affected_users)
+                    .await
+                {
+                    log::error!(error = e.to_string(); "Recording progress failed");
                 }
+                totals.add(outcome);
                 windows.insert(md5, window);
             }
             Err(e) => {
@@ -576,7 +611,7 @@ pub async fn serve(context: Context) -> anyhow::Result<()> {
     let run = Arc::new(RecalculationRun {
         dry_run: deploy_args.dry_run,
         osu_files: OsuFiles::new(options.osu_dir.clone()),
-        planned: dry_run_tracks_score_pp(&deploy_args).then(|| Mutex::new(HashMap::new())),
+        planned: dry_run_plans_scores(&deploy_args).then(|| Mutex::new(HashMap::new())),
         change_log: options
             .changes_file
             .as_ref()
@@ -597,7 +632,9 @@ pub async fn serve(context: Context) -> anyhow::Result<()> {
         if !deploy_args.total_pp_only {
             let all_md5s =
                 beatmaps_to_recalculate(scope, &deploy_args.filters, ctx.clone()).await?;
-            let mut windows = progress.done(scope);
+            let done = progress.done(scope);
+            let mut windows = done.windows;
+            totals.affected_users.extend(done.affected_users);
             let todo: Vec<String> = all_md5s
                 .iter()
                 .filter(|md5| !windows.contains_key(*md5))
@@ -616,7 +653,7 @@ pub async fn serve(context: Context) -> anyhow::Result<()> {
                     scope,
                     todo,
                     &deploy_args,
-                    Some(&progress),
+                    &progress,
                     ctx.clone(),
                     run.clone(),
                     &mut totals,
@@ -641,7 +678,7 @@ pub async fn serve(context: Context) -> anyhow::Result<()> {
                     scope,
                     raced,
                     &deploy_args,
-                    None,
+                    &progress,
                     ctx.clone(),
                     run.clone(),
                     &mut totals,
@@ -668,6 +705,7 @@ pub async fn serve(context: Context) -> anyhow::Result<()> {
                 inconsistent_bests = totals.inconsistent_bests,
                 changed_first_places = totals.changed_first_places,
                 first_place_conflicts = totals.first_place_conflicts,
+                unknown_beatmaps = totals.unknown_beatmaps,
                 affected_players = totals.affected_users.len(),
                 failed_beatmaps = totals.failed.len(),
                 failed_beatmap_md5s = totals.failed.iter().map(|(md5, _)| md5.as_str()).collect::<Vec<_>>().join(","),
@@ -706,7 +744,7 @@ pub async fn serve(context: Context) -> anyhow::Result<()> {
 
     if failed_beatmaps + failed_players > 0 {
         return Err(anyhow!(
-            "{failed_beatmaps} beatmaps and {failed_players} players failed; their errors are logged above, and re-running with the same DEPLOY_PROGRESS_FILE retries them"
+            "{failed_beatmaps} beatmaps and {failed_players} players failed; their errors are logged above. Re-running with the same DEPLOY_PROGRESS_FILE retries the failed beatmaps and recalculates the players again"
         ));
     }
     Ok(())
@@ -745,7 +783,7 @@ async fn preview_recalculation(deploy_args: &DeployArgs, ctx: Arc<Context>) -> a
     Ok(())
 }
 
-fn dry_run_tracks_score_pp(deploy_args: &DeployArgs) -> bool {
+fn dry_run_plans_scores(deploy_args: &DeployArgs) -> bool {
     deploy_args.dry_run && deploy_args.total_pp && !deploy_args.total_pp_only
 }
 
@@ -753,7 +791,7 @@ async fn validate_dry_run_tracking(
     deploy_args: &DeployArgs,
     ctx: Arc<Context>,
 ) -> anyhow::Result<()> {
-    if !dry_run_tracks_score_pp(deploy_args) {
+    if !dry_run_plans_scores(deploy_args) {
         return Ok(());
     }
 
@@ -764,9 +802,9 @@ async fn validate_dry_run_tracking(
         matching_scores += scope_scores;
     }
 
-    if matching_scores > MAX_DRY_RUN_TRACKED_SCORE_PPS {
+    if matching_scores > MAX_DRY_RUN_PLANNED_SCORES {
         return Err(anyhow!(
-            "DEPLOY_DRY_RUN would need to retain {matching_scores} planned score PP values to simulate player stats; limit is {MAX_DRY_RUN_TRACKED_SCORE_PPS}. Use DEPLOY_PREVIEW=1, narrow the score filters, or dry-run without DEPLOY_TOTAL_PP."
+            "DEPLOY_DRY_RUN would need to retain {matching_scores} planned score PP values to simulate player stats; limit is {MAX_DRY_RUN_PLANNED_SCORES}. Use DEPLOY_PREVIEW=1, narrow the score filters, or dry-run without DEPLOY_TOTAL_PP."
         ));
     }
 
@@ -838,17 +876,6 @@ impl DeployFilters {
         } else {
             format!("AND {}", conditions.join(" AND "))
         }
-    }
-
-    /// Whether the filters select a score for new pp. Beatmap filters (mapper, beatmap ids)
-    /// select whole beatmaps before this.
-    fn selects(&self, score: &BeatmapScore) -> bool {
-        self.mods_filter.is_none_or(|mods| score.mods & mods > 0)
-            && self
-                .neq_mods_filter
-                .is_none_or(|mods| score.mods & mods == 0)
-            && (!self.pp_zero || score.pp == 0.0)
-            && self.after_time.is_none_or(|time| score.time >= time)
     }
 }
 
@@ -1020,6 +1047,12 @@ fn deploy_args_from_env() -> anyhow::Result<DeployArgs> {
             "DEPLOY_PREVIEW and DEPLOY_DRY_RUN cannot both be set"
         ));
     }
+    let options = RunOptions::from_env()?;
+    if dry_run && (options.progress_file.is_some() || options.changes_file.is_some()) {
+        return Err(anyhow!(
+            "DEPLOY_DRY_RUN cannot use DEPLOY_PROGRESS_FILE or DEPLOY_CHANGES_FILE: a dry run would record beatmaps as done and changes that never happened"
+        ));
+    }
 
     Ok(DeployArgs {
         modes: modes_str
@@ -1036,7 +1069,7 @@ fn deploy_args_from_env() -> anyhow::Result<DeployArgs> {
         total_pp: total_pp_str.to_lowercase().trim() == "1",
         preview,
         dry_run,
-        options: RunOptions::from_env()?,
+        options,
         filters: DeployFilters {
             mods_filter: mods_filter_str
                 .map(|mods| mods.trim().parse::<i32>().expect("failed to parse mods")),

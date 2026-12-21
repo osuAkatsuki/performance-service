@@ -5,11 +5,14 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use anyhow::anyhow;
+
 use crate::context::Context;
 use crate::usecases;
 
 /// Reads a beatmap's `.osu` file from a local folder when the folder has the version the scores
-/// were set on, and otherwise from beatmaps-service.
+/// were set on, and otherwise from beatmaps-service. A file of another version fails the beatmap:
+/// its scores were set on a map that no longer exists, and keep their pp.
 pub struct OsuFiles {
     /// A folder of `<beatmap_id>.osu` files, such as one synced from beatmaps-service's storage
     dir: Option<PathBuf>,
@@ -51,11 +54,9 @@ impl OsuFiles {
         self.fetched.fetch_add(1, Ordering::Relaxed);
         if md5_hex(&bytes) != beatmap_md5 {
             self.other_version.fetch_add(1, Ordering::Relaxed);
-            log::warn!(
-                beatmap_id = beatmap_id,
-                beatmap_md5 = beatmap_md5;
-                "The .osu file is a different version than the scores were set on",
-            );
+            return Err(anyhow!(
+                "the .osu file of beatmap {beatmap_id} is another version than the scores were set on"
+            ));
         }
 
         Ok(bytes)
