@@ -185,19 +185,15 @@ pub async fn recalculate_beatmap(
     } else {
         None
     };
-    if first_place_change
-        .as_ref()
-        .is_some_and(|change| change.held_elsewhere)
-    {
+    if let Some(conflict) = first_place_change.take_if(|change| change.held_elsewhere) {
         outcome.first_place_conflict = true;
         log::warn!(
             beatmap_md5 = beatmap_md5,
             mode = scope.mode,
             rx = scope.rx,
-            score_id = first_place_change.as_ref().and_then(|change| change.new).map(|(id, _)| id);
+            score_id = conflict.new.map(|(id, _)| id);
             "First place left as it is: its score id is another first place's",
         );
-        first_place_change = None;
     }
 
     outcome.changed_pp = pp_changes.len();

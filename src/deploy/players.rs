@@ -3,7 +3,6 @@
 
 use std::ops::DerefMut;
 use std::sync::Arc;
-use std::time::SystemTime;
 
 use redis::AsyncCommands;
 
@@ -176,34 +175,26 @@ async fn update_leaderboards(
     .fetch_one(ctx.database.get().await?.deref_mut())
     .await?;
 
-    let now = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)?
-        .as_secs() as i64;
+    let now = i64::from(super::unix_time()?);
     let active = last_score_time.is_some_and(|time| now - i64::from(time) < 60 * 24 * 60 * 60);
 
+    if run.dry_run {
+        return Ok(());
+    }
+
+    let mut redis = ctx.redis.get_multiplexed_async_connection().await?;
     if privileges & 1 != 0 && active {
-        let mut keys = vec![format!("ripple:{}", scope.redis_board())];
+        let board = format!("ripple:{}", scope.redis_board());
+        let _: () = redis.zadd(&board, user_id.to_string(), total_pp).await?;
         // score-service keeps players of an unknown country off the country leaderboards
         if country != "XX" {
-            keys.push(format!(
-                "ripple:{}:{}",
-                scope.redis_board(),
-                country.to_lowercase()
-            ));
-        }
-
-        if !run.dry_run {
-            let mut redis = ctx.redis.get_multiplexed_async_connection().await?;
-            for key in &keys {
-                let _: () = redis.zadd(key, user_id.to_string(), total_pp).await?;
-            }
+            let country_board = format!("{board}:{}", country.to_lowercase());
+            let _: () = redis
+                .zadd(country_board, user_id.to_string(), total_pp)
+                .await?;
         }
     }
-
-    if !run.dry_run {
-        let mut redis = ctx.redis.get_multiplexed_async_connection().await?;
-        let _: () = redis.publish("peppy:update_cached_stats", user_id).await?;
-    }
+    let _: () = redis.publish("peppy:update_cached_stats", user_id).await?;
 
     Ok(())
 }

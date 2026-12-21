@@ -68,7 +68,6 @@ impl Scope {
 }
 
 /// Settings that change how a run works, not what it recalculates.
-#[derive(Default)]
 struct RunOptions {
     beatmap_concurrency: usize,
     player_concurrency: usize,
@@ -97,14 +96,6 @@ impl RunOptions {
             progress_file: path("DEPLOY_PROGRESS_FILE"),
             changes_file: path("DEPLOY_CHANGES_FILE"),
         })
-    }
-
-    fn interactive_defaults() -> Self {
-        Self {
-            beatmap_concurrency: 10,
-            player_concurrency: 20,
-            ..Default::default()
-        }
     }
 }
 
@@ -591,8 +582,7 @@ pub async fn serve(context: Context) -> anyhow::Result<()> {
 
         if deploy_args.total_pp {
             let user_ids: Vec<i32> = if deploy_args.total_pp_only {
-                find_affected_user_ids(scope.mode, scope.rx, ctx.clone(), &deploy_args.filters)
-                    .await?
+                find_affected_user_ids(scope, ctx.clone(), &deploy_args.filters).await?
             } else {
                 totals.affected_users.into_iter().collect()
             };
@@ -626,19 +616,6 @@ pub async fn serve(context: Context) -> anyhow::Result<()> {
     Ok(())
 }
 
-impl DeployFilters {
-    /// Whether the filters select a score for new pp. Beatmap filters (mapper, beatmap ids)
-    /// select whole beatmaps before this.
-    fn selects(&self, score: &BeatmapScore) -> bool {
-        self.mods_filter.is_none_or(|mods| score.mods & mods > 0)
-            && self
-                .neq_mods_filter
-                .is_none_or(|mods| score.mods & mods == 0)
-            && (!self.pp_zero || score.pp == 0.0)
-            && self.after_time.is_none_or(|time| score.time >= time)
-    }
-}
-
 fn recalculation_scopes(deploy_args: &DeployArgs) -> Vec<Scope> {
     let mut scopes = Vec::new();
     for &mode in &deploy_args.modes {
@@ -654,13 +631,8 @@ fn recalculation_scopes(deploy_args: &DeployArgs) -> Vec<Scope> {
 
 async fn preview_recalculation(deploy_args: &DeployArgs, ctx: Arc<Context>) -> anyhow::Result<()> {
     for scope in recalculation_scopes(deploy_args) {
-        let (matching_scores, matching_beatmaps) = count_matching_scores_and_beatmaps(
-            scope.mode,
-            scope.rx,
-            ctx.clone(),
-            &deploy_args.filters,
-        )
-        .await?;
+        let (matching_scores, matching_beatmaps) =
+            count_matching_scores_and_beatmaps(scope, ctx.clone(), &deploy_args.filters).await?;
 
         log::info!(
             mode = scope.mode,
@@ -691,13 +663,8 @@ async fn validate_dry_run_tracking(
 
     let mut matching_scores = 0;
     for scope in recalculation_scopes(deploy_args) {
-        let (scope_scores, _) = count_matching_scores_and_beatmaps(
-            scope.mode,
-            scope.rx,
-            ctx.clone(),
-            &deploy_args.filters,
-        )
-        .await?;
+        let (scope_scores, _) =
+            count_matching_scores_and_beatmaps(scope, ctx.clone(), &deploy_args.filters).await?;
         matching_scores += scope_scores;
     }
 
@@ -775,20 +742,25 @@ impl DeployFilters {
             format!("AND {}", conditions.join(" AND "))
         }
     }
+
+    /// Whether the filters select a score for new pp. Beatmap filters (mapper, beatmap ids)
+    /// select whole beatmaps before this.
+    fn selects(&self, score: &BeatmapScore) -> bool {
+        self.mods_filter.is_none_or(|mods| score.mods & mods > 0)
+            && self
+                .neq_mods_filter
+                .is_none_or(|mods| score.mods & mods == 0)
+            && (!self.pp_zero || score.pp == 0.0)
+            && self.after_time.is_none_or(|time| score.time >= time)
+    }
 }
 
 async fn find_affected_user_ids(
-    mode: i32,
-    rx: i32,
+    scope: Scope,
     ctx: Arc<Context>,
     filters: &DeployFilters,
 ) -> anyhow::Result<Vec<i32>> {
-    let scores_table = match rx {
-        0 => "scores",
-        1 => "scores_relax",
-        2 => "scores_ap",
-        _ => unreachable!(),
-    };
+    let scores_table = scope.scores_table();
     let score_conditions = filters.score_conditions(Some("s"));
 
     let user_ids: Vec<i32> = if let Some(mapper_filter) = &filters.mapper_filter {
@@ -797,7 +769,7 @@ async fn find_affected_user_ids(
             WHERE s.completed IN (2, 3) AND s.play_mode = ? {} AND b.file_name LIKE ?",
             scores_table, score_conditions,
         ))
-        .bind(mode)
+        .bind(scope.mode)
         .bind(format!("%({mapper_filter})%"))
         .fetch_all(ctx.database.get().await?.deref_mut())
         .await?
@@ -815,7 +787,7 @@ async fn find_affected_user_ids(
             WHERE s.completed IN (2, 3) AND s.play_mode = ? {} AND b.beatmap_id IN {}",
             scores_table, score_conditions, formatted_beatmap_ids
         ))
-        .bind(mode)
+        .bind(scope.mode)
         .fetch_all(ctx.database.get().await?.deref_mut())
         .await?
     } else {
@@ -824,7 +796,7 @@ async fn find_affected_user_ids(
             WHERE s.completed IN (2, 3) AND s.play_mode = ? {}",
             scores_table, score_conditions,
         ))
-        .bind(mode)
+        .bind(scope.mode)
         .fetch_all(ctx.database.get().await?.deref_mut())
         .await?
     };
@@ -833,17 +805,11 @@ async fn find_affected_user_ids(
 }
 
 async fn count_matching_scores_and_beatmaps(
-    mode: i32,
-    rx: i32,
+    scope: Scope,
     ctx: Arc<Context>,
     filters: &DeployFilters,
 ) -> anyhow::Result<(i64, i64)> {
-    let scores_table = match rx {
-        0 => "scores",
-        1 => "scores_relax",
-        2 => "scores_ap",
-        _ => unreachable!(),
-    };
+    let scores_table = scope.scores_table();
     let score_conditions = filters.score_conditions(Some("s"));
 
     let counts: (i64, i64) = if let Some(mapper_filter) = &filters.mapper_filter {
@@ -853,7 +819,7 @@ async fn count_matching_scores_and_beatmaps(
             WHERE s.completed IN (2, 3) AND s.play_mode = ? {} AND b.file_name LIKE ?",
             scores_table, score_conditions,
         ))
-        .bind(mode)
+        .bind(scope.mode)
         .bind(format!("%({mapper_filter})%"))
         .fetch_one(ctx.database.get().await?.deref_mut())
         .await?
@@ -872,7 +838,7 @@ async fn count_matching_scores_and_beatmaps(
             WHERE s.completed IN (2, 3) AND s.play_mode = ? {} AND b.beatmap_id IN {}",
             scores_table, score_conditions, formatted_beatmap_ids
         ))
-        .bind(mode)
+        .bind(scope.mode)
         .fetch_one(ctx.database.get().await?.deref_mut())
         .await?
     } else {
@@ -882,7 +848,7 @@ async fn count_matching_scores_and_beatmaps(
             WHERE s.completed IN (2, 3) AND s.play_mode = ? {}",
             scores_table, score_conditions,
         ))
-        .bind(mode)
+        .bind(scope.mode)
         .fetch_one(ctx.database.get().await?.deref_mut())
         .await?
     };
@@ -1157,7 +1123,7 @@ fn deploy_args_from_input() -> anyhow::Result<DeployArgs> {
         total_pp: total,
         preview: false,
         dry_run: false,
-        options: RunOptions::interactive_defaults(),
+        options: RunOptions::from_env()?,
         filters: DeployFilters {
             mods_filter: mods_value,
             neq_mods_filter: neq_mods_value,
