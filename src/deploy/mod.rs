@@ -1,94 +1,725 @@
-use crate::usecases::vanilla_performance::{self, Play, PlayResult};
-use crate::{context::Context, usecases};
-use akatsuki_pp_rs::model::mode::GameMode;
-use akatsuki_pp_rs::Beatmap;
-use anyhow::{anyhow, Context as _};
-use futures::stream::FuturesUnordered;
-use futures::StreamExt;
-use redis::AsyncCommands;
-use std::cmp::Ordering;
-use std::collections::HashMap;
+//! The `deploy` component recalculates scores beatmap by beatmap: their pp, each player's best
+//! score and the beatmap's first place. Then it recalculates the stats of every player whose
+//! scores changed. It runs while players keep submitting scores.
+
+mod beatmap;
+mod osu_files;
+mod players;
+mod rules;
+
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
-use std::{ops::DerefMut, sync::Arc, time::SystemTime};
-use tokio::sync::{Mutex, Semaphore};
+use std::ops::DerefMut;
+use std::path::PathBuf;
+use std::sync::atomic::Ordering as AtomicOrdering;
+use std::sync::Arc;
+use std::time::{Instant, SystemTime};
 
-#[derive(Clone, sqlx::FromRow)]
-struct LightweightScore {
-    pub id: i64,
-    #[sqlx(rename = "userid")]
-    pub user_id: i32,
-    pub beatmap_md5: String,
-    pub mods: i32,
-    pub max_combo: i32,
-    pub play_mode: i32,
-    pub beatmap_id: i32,
-    pub pp: f32,
-    pub accuracy: f32,
-    pub completed: i32,
+use anyhow::anyhow;
+use futures::StreamExt;
+use tokio::sync::Mutex;
 
-    #[sqlx(rename = "misses_count")]
-    pub count_misses: i32,
+use crate::context::Context;
+use beatmap::{BeatmapOutcome, BeatmapScore, FirstPlaceChange};
+use osu_files::OsuFiles;
 
-    #[sqlx(rename = "300_count")]
-    pub count_300: i32,
-    #[sqlx(rename = "100_count")]
-    pub count_100: i32,
-    #[sqlx(rename = "50_count")]
-    pub count_50: i32,
-    #[sqlx(rename = "gekis_count")]
-    pub count_geki: i32,
-    #[sqlx(rename = "katus_count")]
-    pub count_katu: i32,
-    #[sqlx(rename = "score")]
-    pub total_score: i32,
+const MAX_DRY_RUN_TRACKED_SCORE_PPS: i64 = 100_000;
+/// Beatmaps that got new scores while their scope was recalculated are recalculated again, until
+/// none did or this many passes ran.
+const MAX_CATCH_UP_PASSES: usize = 3;
+const PROGRESS_LOG_INTERVAL: usize = 1000;
+
+/// A game mode with relax, autopilot or neither: a scores table and its stats.
+#[derive(Clone, Copy, Debug)]
+pub struct Scope {
+    pub mode: i32,
+    pub rx: i32,
 }
 
-#[derive(Clone, sqlx::FromRow)]
-struct ScoreStatus {
-    pub id: i64,
-    pub pp: f32,
-    pub completed: i32,
+impl Scope {
+    pub fn scores_table(self) -> &'static str {
+        match self.rx {
+            0 => "scores",
+            1 => "scores_relax",
+            _ => "scores_ap",
+        }
+    }
+
+    /// The `user_stats.mode` of the scope
+    pub fn stats_mode(self) -> i32 {
+        self.mode + 4 * self.rx
+    }
+
+    /// The Redis leaderboard of the scope, after `ripple:`
+    pub fn redis_board(self) -> String {
+        let board = match self.rx {
+            0 => "leaderboard",
+            1 => "relaxboard",
+            _ => "autoboard",
+        };
+        let mode = match self.mode {
+            0 => "std",
+            1 => "taiko",
+            2 => "ctb",
+            _ => "mania",
+        };
+        format!("{board}:{mode}")
+    }
 }
 
-#[derive(Clone)]
-struct RecalculationRun {
+/// Settings that change how a run works, not what it recalculates.
+#[derive(Default)]
+struct RunOptions {
+    beatmap_concurrency: usize,
+    player_concurrency: usize,
+    osu_dir: Option<PathBuf>,
+    progress_file: Option<PathBuf>,
+    changes_file: Option<PathBuf>,
+}
+
+impl RunOptions {
+    fn from_env() -> anyhow::Result<Self> {
+        let path = |name: &str| std::env::var(name).ok().map(PathBuf::from);
+        let count = |name: &str, default: usize| -> anyhow::Result<usize> {
+            match std::env::var(name) {
+                Ok(value) => value
+                    .trim()
+                    .parse()
+                    .map_err(|_| anyhow!("failed to parse {name}")),
+                Err(_) => Ok(default),
+            }
+        };
+
+        Ok(Self {
+            beatmap_concurrency: count("DEPLOY_BEATMAP_CONCURRENCY", 10)?,
+            player_concurrency: count("DEPLOY_PLAYER_CONCURRENCY", 20)?,
+            osu_dir: path("DEPLOY_OSU_DIR"),
+            progress_file: path("DEPLOY_PROGRESS_FILE"),
+            changes_file: path("DEPLOY_CHANGES_FILE"),
+        })
+    }
+
+    fn interactive_defaults() -> Self {
+        Self {
+            beatmap_concurrency: 10,
+            player_concurrency: 20,
+            ..Default::default()
+        }
+    }
+}
+
+/// The pp and status a dry run would have given each score it changed
+type PlannedChanges = HashMap<i64, (Option<f32>, Option<i32>)>;
+
+pub struct RecalculationRun {
     dry_run: bool,
-    dry_run_score_pp: Option<Arc<Mutex<HashMap<i64, f32>>>>,
+    osu_files: OsuFiles,
+    /// In a dry run, the pp and statuses it would have written, for the players' stats
+    planned: Option<Mutex<PlannedChanges>>,
+    change_log: Option<ChangeLog>,
 }
 
 impl RecalculationRun {
-    fn new(dry_run: bool, track_score_pp: bool) -> Self {
-        Self {
-            dry_run,
-            dry_run_score_pp: (dry_run && track_score_pp)
-                .then(|| Arc::new(Mutex::new(HashMap::new()))),
-        }
+    async fn plan_pp(&self, score_id: i64, pp: f32) -> anyhow::Result<()> {
+        self.plan(score_id, |entry| entry.0 = Some(pp)).await
     }
 
-    async fn record_score_pp(&self, score_id: i64, pp: f32) {
-        if let Some(score_pp) = &self.dry_run_score_pp {
-            score_pp.lock().await.insert(score_id, pp);
-        }
+    async fn plan_completed(&self, score_id: i64, completed: i32) -> anyhow::Result<()> {
+        self.plan(score_id, |entry| entry.1 = Some(completed)).await
     }
 
-    async fn score_pp(&self, score_id: i64) -> Option<f32> {
-        let Some(score_pp) = &self.dry_run_score_pp else {
-            return None;
+    async fn plan(
+        &self,
+        score_id: i64,
+        update: impl FnOnce(&mut (Option<f32>, Option<i32>)),
+    ) -> anyhow::Result<()> {
+        let Some(planned) = &self.planned else {
+            return Ok(());
         };
 
-        score_pp.lock().await.get(&score_id).copied()
+        let mut planned = planned.lock().await;
+        if planned.len() as i64 >= MAX_DRY_RUN_TRACKED_SCORE_PPS && !planned.contains_key(&score_id)
+        {
+            return Err(anyhow!(
+                "the dry run would keep more than {MAX_DRY_RUN_TRACKED_SCORE_PPS} planned changes; narrow the filters or dry-run without DEPLOY_TOTAL_PP"
+            ));
+        }
+        update(planned.entry(score_id).or_default());
+        Ok(())
+    }
+
+    async fn planned(&self, score_id: i64) -> (Option<f32>, Option<i32>) {
+        match &self.planned {
+            Some(planned) => planned
+                .lock()
+                .await
+                .get(&score_id)
+                .copied()
+                .unwrap_or_default(),
+            None => (None, None),
+        }
     }
 }
 
-fn round(x: f32, decimals: u32) -> f32 {
-    let y = 10i32.pow(decimals) as f32;
-    (x * y).round() / y
+/// A tab-separated record of every change a run writes, with the old values, to undo it.
+pub struct ChangeLog {
+    file: Mutex<std::io::BufWriter<std::fs::File>>,
 }
 
-const MAX_CONCURRENT_BEATMAP_TASKS: usize = 10;
-const MAX_CONCURRENT_TASKS: usize = 100;
-const BATCH_SIZE: u32 = 1000;
-const MAX_DRY_RUN_TRACKED_SCORE_PPS: i64 = 100_000;
+impl ChangeLog {
+    fn open(path: &PathBuf) -> anyhow::Result<Self> {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?;
+        Ok(Self {
+            file: Mutex::new(std::io::BufWriter::new(file)),
+        })
+    }
+
+    async fn record(
+        &self,
+        scope: Scope,
+        beatmap_md5: &str,
+        pp_changes: &[(i64, f32, f32)],
+        status_changes: &[(i64, i32, i32)],
+        first_place_change: Option<&FirstPlaceChange>,
+    ) -> anyhow::Result<()> {
+        let table = scope.scores_table();
+        let mut file = self.file.lock().await;
+        for (id, old, new) in pp_changes {
+            writeln!(file, "pp\t{table}\t{id}\t{old}\t{new}")?;
+        }
+        for (id, old, new) in status_changes {
+            writeln!(file, "completed\t{table}\t{id}\t{old}\t{new}")?;
+        }
+        if let Some(change) = first_place_change {
+            let id = |holder: Option<(i64, i32)>| match holder {
+                Some((score_id, user_id)) => format!("{score_id}\t{user_id}"),
+                None => "-\t-".to_owned(),
+            };
+            writeln!(
+                file,
+                "first_place\t{beatmap_md5}\t{}\t{}\t{}\t{}",
+                scope.mode,
+                scope.rx,
+                id(change.old),
+                id(change.new),
+            )?;
+        }
+        file.flush()?;
+        Ok(())
+    }
+}
+
+/// The beatmaps a run finished, so that a stopped run can resume where it was.
+struct Progress {
+    done: HashSet<String>,
+    file: Option<Mutex<std::fs::File>>,
+}
+
+impl Progress {
+    fn open(path: Option<&PathBuf>) -> anyhow::Result<Self> {
+        let Some(path) = path else {
+            return Ok(Self {
+                done: HashSet::new(),
+                file: None,
+            });
+        };
+
+        let done = match std::fs::read_to_string(path) {
+            Ok(text) => text.lines().map(str::to_owned).collect(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashSet::new(),
+            Err(e) => return Err(e.into()),
+        };
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?;
+        Ok(Self {
+            done,
+            file: Some(Mutex::new(file)),
+        })
+    }
+
+    fn key(scope: Scope, beatmap_md5: &str) -> String {
+        format!("{} {} {beatmap_md5}", scope.mode, scope.rx)
+    }
+
+    fn is_done(&self, scope: Scope, beatmap_md5: &str) -> bool {
+        self.done.contains(&Self::key(scope, beatmap_md5))
+    }
+
+    async fn mark_done(&self, scope: Scope, beatmap_md5: &str) -> anyhow::Result<()> {
+        if let Some(file) = &self.file {
+            writeln!(file.lock().await, "{}", Self::key(scope, beatmap_md5))?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct ScopeTotals {
+    affected_users: HashSet<i32>,
+    beatmaps: usize,
+    recalculated_scores: usize,
+    changed_pp: usize,
+    changed_statuses: usize,
+    moved_bests: usize,
+    inconsistent_bests: usize,
+    changed_first_places: usize,
+    first_place_conflicts: usize,
+    failed: Vec<(String, String)>,
+}
+
+impl ScopeTotals {
+    fn add(&mut self, outcome: BeatmapOutcome) {
+        self.beatmaps += 1;
+        self.affected_users.extend(outcome.affected_users);
+        self.recalculated_scores += outcome.recalculated_scores;
+        self.changed_pp += outcome.changed_pp;
+        self.changed_statuses += outcome.changed_statuses;
+        self.moved_bests += outcome.moved_bests;
+        self.inconsistent_bests += outcome.inconsistent_bests;
+        self.changed_first_places += usize::from(outcome.changed_first_place);
+        self.first_place_conflicts += usize::from(outcome.first_place_conflict);
+    }
+}
+
+fn unix_time() -> anyhow::Result<i32> {
+    Ok(SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)?
+        .as_secs()
+        .try_into()?)
+}
+
+/// The beatmaps with scores the filters select, the one whose best selected score is worth the
+/// most first.
+async fn beatmaps_to_recalculate(
+    scope: Scope,
+    filters: &DeployFilters,
+    ctx: Arc<Context>,
+) -> anyhow::Result<Vec<String>> {
+    let table = scope.scores_table();
+    let score_conditions = filters.score_conditions(Some("s"));
+    let (join, beatmap_condition) = if filters.mapper_filter.is_some() {
+        (
+            "INNER JOIN beatmaps b USING(beatmap_md5)",
+            "AND b.file_name LIKE ?".to_owned(),
+        )
+    } else if let Some(maps) = &filters.map_filter {
+        let ids: Vec<String> = maps.iter().map(i32::to_string).collect();
+        (
+            "INNER JOIN beatmaps b USING(beatmap_md5)",
+            format!("AND b.beatmap_id IN ({})", ids.join(",")),
+        )
+    } else {
+        ("", String::new())
+    };
+
+    let query = format!(
+        "SELECT s.beatmap_md5 FROM {table} s {join}
+        WHERE s.completed IN (2, 3) AND s.play_mode = ? {score_conditions} {beatmap_condition}
+        GROUP BY s.beatmap_md5
+        ORDER BY MAX(s.pp) DESC"
+    );
+    let mut query = sqlx::query_as(&query).bind(scope.mode);
+    if let Some(mapper) = &filters.mapper_filter {
+        query = query.bind(format!("%({mapper})%"));
+    }
+    let md5s: Vec<(String,)> = query
+        .fetch_all(ctx.database.get().await?.deref_mut())
+        .await?;
+
+    Ok(md5s.into_iter().map(|(md5,)| md5).collect())
+}
+
+/// The beatmaps that got passed scores since the given time.
+async fn beatmaps_with_scores_since(
+    scope: Scope,
+    since: i32,
+    ctx: Arc<Context>,
+) -> anyhow::Result<HashSet<String>> {
+    let md5s: Vec<(String,)> = sqlx::query_as(&format!(
+        "SELECT DISTINCT beatmap_md5 FROM {} WHERE completed IN (2, 3) AND time >= ? AND play_mode = ?",
+        scope.scores_table()
+    ))
+    .bind(since)
+    .bind(scope.mode)
+    .fetch_all(ctx.database.get().await?.deref_mut())
+    .await?;
+
+    Ok(md5s.into_iter().map(|(md5,)| md5).collect())
+}
+
+async fn recalculate_beatmaps(
+    scope: Scope,
+    md5s: Vec<String>,
+    deploy_args: &DeployArgs,
+    progress: Option<&Progress>,
+    ctx: Arc<Context>,
+    run: Arc<RecalculationRun>,
+    totals: &mut ScopeTotals,
+) {
+    let total = md5s.len();
+    let started = Instant::now();
+    let filters = Arc::new(deploy_args.filters.clone());
+
+    let mut outcomes = futures::stream::iter(md5s)
+        .map(|md5| {
+            let (ctx, run, filters) = (ctx.clone(), run.clone(), filters.clone());
+            async move {
+                let outcome =
+                    tokio::spawn({
+                        let md5 = md5.clone();
+                        async move {
+                            beatmap::recalculate_beatmap(&md5, scope, &filters, ctx, &run).await
+                        }
+                    })
+                    .await;
+                (md5, outcome)
+            }
+        })
+        .buffer_unordered(deploy_args.options.beatmap_concurrency.max(1));
+
+    let mut processed = 0;
+    while let Some((md5, outcome)) = outcomes.next().await {
+        processed += 1;
+        match outcome {
+            Ok(Ok(outcome)) => {
+                if outcome.changed_pp + outcome.changed_statuses > 0 || outcome.changed_first_place
+                {
+                    log::info!(
+                        beatmap_md5 = md5.as_str(),
+                        mode = scope.mode,
+                        rx = scope.rx,
+                        recalculated_scores = outcome.recalculated_scores,
+                        changed_pp = outcome.changed_pp,
+                        changed_statuses = outcome.changed_statuses,
+                        moved_bests = outcome.moved_bests,
+                        changed_first_place = outcome.changed_first_place,
+                        dry_run = run.dry_run;
+                        "Recalculated beatmap",
+                    );
+                }
+                totals.add(outcome);
+                if let Some(progress) = progress {
+                    if let Err(e) = progress.mark_done(scope, &md5).await {
+                        log::error!(error = e.to_string(); "Recording progress failed");
+                    }
+                }
+            }
+            Ok(Err(e)) => {
+                log::error!(beatmap_md5 = md5.as_str(), mode = scope.mode, rx = scope.rx, error = format!("{e:#}"); "Recalculating beatmap failed");
+                totals.failed.push((md5, format!("{e:#}")));
+            }
+            Err(e) => {
+                log::error!(beatmap_md5 = md5.as_str(), mode = scope.mode, rx = scope.rx, error = e.to_string(); "Recalculating beatmap panicked");
+                totals.failed.push((md5, e.to_string()));
+            }
+        }
+
+        if processed % PROGRESS_LOG_INTERVAL == 0 || processed == total {
+            let per_second = processed as f64 / started.elapsed().as_secs_f64().max(0.001);
+            log::info!(
+                mode = scope.mode,
+                rx = scope.rx,
+                beatmaps_processed = processed,
+                beatmaps_left = total - processed,
+                beatmaps_per_second = per_second,
+                minutes_left = (total - processed) as f64 / per_second / 60.0,
+                changed_pp = totals.changed_pp,
+                changed_statuses = totals.changed_statuses,
+                changed_first_places = totals.changed_first_places,
+                failed = totals.failed.len(),
+                osu_files_read_locally = run.osu_files.read_locally.load(AtomicOrdering::Relaxed),
+                osu_files_fetched = run.osu_files.fetched.load(AtomicOrdering::Relaxed);
+                "Beatmap recalculation progress",
+            );
+        }
+    }
+}
+
+async fn recalculate_players(
+    scope: Scope,
+    user_ids: Vec<i32>,
+    concurrency: usize,
+    ctx: Arc<Context>,
+    run: Arc<RecalculationRun>,
+) -> usize {
+    let total = user_ids.len();
+    let mut results = futures::stream::iter(user_ids)
+        .map(|user_id| {
+            let (ctx, run) = (ctx.clone(), run.clone());
+            async move {
+                let result = tokio::spawn(async move {
+                    players::recalculate_player(user_id, scope, ctx, &run).await
+                })
+                .await;
+                (user_id, result)
+            }
+        })
+        .buffer_unordered(concurrency.max(1));
+
+    let (mut processed, mut failed) = (0, 0);
+    while let Some((user_id, result)) = results.next().await {
+        processed += 1;
+        let error = match result {
+            Ok(Ok(())) => None,
+            Ok(Err(e)) => Some(format!("{e:#}")),
+            Err(e) => Some(e.to_string()),
+        };
+        if let Some(error) = error {
+            failed += 1;
+            log::error!(user_id = user_id, mode = scope.mode, rx = scope.rx, error = error; "Recalculating player failed");
+        }
+        if processed % PROGRESS_LOG_INTERVAL == 0 || processed == total {
+            log::info!(mode = scope.mode, rx = scope.rx, players_processed = processed, players_left = total - processed, failed = failed; "Player recalculation progress");
+        }
+    }
+    failed
+}
+
+pub async fn serve(context: Context) -> anyhow::Result<()> {
+    let deploy_args = retrieve_deploy_args()?;
+    let ctx = Arc::new(context);
+
+    if deploy_args.preview {
+        return preview_recalculation(&deploy_args, ctx).await;
+    }
+
+    validate_dry_run_tracking(&deploy_args, ctx.clone()).await?;
+
+    let options = &deploy_args.options;
+    let run = Arc::new(RecalculationRun {
+        dry_run: deploy_args.dry_run,
+        osu_files: OsuFiles::new(options.osu_dir.clone()),
+        planned: dry_run_tracks_score_pp(&deploy_args).then(|| Mutex::new(HashMap::new())),
+        change_log: options
+            .changes_file
+            .as_ref()
+            .map(ChangeLog::open)
+            .transpose()?,
+    });
+    let progress = Progress::open(options.progress_file.as_ref())?;
+
+    if run.dry_run {
+        log::info!("Dry run started; score, status, stats, first place, leaderboard, and cache writes will be logged but not performed");
+    }
+
+    let mut failed_beatmaps = 0;
+    let mut failed_players = 0;
+    for scope in recalculation_scopes(&deploy_args) {
+        let mut totals = ScopeTotals::default();
+
+        if !deploy_args.total_pp_only {
+            let started = unix_time()?;
+            let all_md5s =
+                beatmaps_to_recalculate(scope, &deploy_args.filters, ctx.clone()).await?;
+            let todo: Vec<String> = all_md5s
+                .iter()
+                .filter(|md5| !progress.is_done(scope, md5))
+                .cloned()
+                .collect();
+            log::info!(
+                mode = scope.mode,
+                rx = scope.rx,
+                beatmaps = todo.len(),
+                already_done = all_md5s.len() - todo.len(),
+                dry_run = run.dry_run;
+                "Starting beatmap recalculation",
+            );
+            recalculate_beatmaps(
+                scope,
+                todo,
+                &deploy_args,
+                Some(&progress),
+                ctx.clone(),
+                run.clone(),
+                &mut totals,
+            )
+            .await;
+
+            // Players kept submitting scores, and a submission between reading a beatmap and
+            // writing it can leave it with two bests or a stale first place. Those beatmaps are
+            // recalculated again from what is stored now.
+            let scope_md5s: HashSet<String> = all_md5s.into_iter().collect();
+            let mut since = started;
+            for pass in 1..=MAX_CATCH_UP_PASSES {
+                let pass_started = unix_time()?;
+                let md5s: Vec<String> = beatmaps_with_scores_since(scope, since, ctx.clone())
+                    .await?
+                    .into_iter()
+                    .filter(|md5| scope_md5s.contains(md5))
+                    .collect();
+                log::info!(mode = scope.mode, rx = scope.rx, pass = pass, beatmaps = md5s.len(); "Catching up with new scores");
+                if md5s.is_empty() {
+                    break;
+                }
+                recalculate_beatmaps(
+                    scope,
+                    md5s,
+                    &deploy_args,
+                    None,
+                    ctx.clone(),
+                    run.clone(),
+                    &mut totals,
+                )
+                .await;
+                since = pass_started;
+            }
+
+            failed_beatmaps += totals.failed.len();
+            log::info!(
+                mode = scope.mode,
+                rx = scope.rx,
+                beatmaps = totals.beatmaps,
+                recalculated_scores = totals.recalculated_scores,
+                changed_pp = totals.changed_pp,
+                changed_statuses = totals.changed_statuses,
+                moved_bests = totals.moved_bests,
+                inconsistent_bests = totals.inconsistent_bests,
+                changed_first_places = totals.changed_first_places,
+                first_place_conflicts = totals.first_place_conflicts,
+                affected_players = totals.affected_users.len(),
+                failed_beatmaps = totals.failed.len(),
+                failed_beatmap_md5s = totals.failed.iter().map(|(md5, _)| md5.as_str()).collect::<Vec<_>>().join(","),
+                dry_run = run.dry_run;
+                "Beatmap recalculation finished",
+            );
+        }
+
+        if deploy_args.total_pp {
+            let user_ids: Vec<i32> = if deploy_args.total_pp_only {
+                find_affected_user_ids(scope.mode, scope.rx, ctx.clone(), &deploy_args.filters)
+                    .await?
+            } else {
+                totals.affected_users.into_iter().collect()
+            };
+            log::info!(mode = scope.mode, rx = scope.rx, players = user_ids.len(); "Starting player recalculation");
+            failed_players += recalculate_players(
+                scope,
+                user_ids,
+                options.player_concurrency,
+                ctx.clone(),
+                run.clone(),
+            )
+            .await;
+        }
+    }
+
+    log::info!(
+        osu_files_read_locally = run.osu_files.read_locally.load(AtomicOrdering::Relaxed),
+        osu_files_fetched = run.osu_files.fetched.load(AtomicOrdering::Relaxed),
+        osu_files_of_another_version = run.osu_files.other_version.load(AtomicOrdering::Relaxed),
+        failed_beatmaps = failed_beatmaps,
+        failed_players = failed_players,
+        dry_run = run.dry_run;
+        "Recalculation finished",
+    );
+
+    if failed_beatmaps + failed_players > 0 {
+        return Err(anyhow!(
+            "{failed_beatmaps} beatmaps and {failed_players} players failed; their errors are logged above, and re-running with the same DEPLOY_PROGRESS_FILE retries them"
+        ));
+    }
+    Ok(())
+}
+
+impl DeployFilters {
+    /// Whether the filters select a score for new pp. Beatmap filters (mapper, beatmap ids)
+    /// select whole beatmaps before this.
+    fn selects(&self, score: &BeatmapScore) -> bool {
+        self.mods_filter.is_none_or(|mods| score.mods & mods > 0)
+            && self
+                .neq_mods_filter
+                .is_none_or(|mods| score.mods & mods == 0)
+            && (!self.pp_zero || score.pp == 0.0)
+            && self.after_time.is_none_or(|time| score.time >= time)
+    }
+}
+
+fn recalculation_scopes(deploy_args: &DeployArgs) -> Vec<Scope> {
+    let mut scopes = Vec::new();
+    for &mode in &deploy_args.modes {
+        // Mania has no relax or autopilot, and only osu!standard has autopilot
+        for &rx in &deploy_args.relax_bits {
+            if rx == 0 || (rx == 1 && mode != 3) || (rx == 2 && mode == 0) {
+                scopes.push(Scope { mode, rx });
+            }
+        }
+    }
+    scopes
+}
+
+async fn preview_recalculation(deploy_args: &DeployArgs, ctx: Arc<Context>) -> anyhow::Result<()> {
+    for scope in recalculation_scopes(deploy_args) {
+        let (matching_scores, matching_beatmaps) = count_matching_scores_and_beatmaps(
+            scope.mode,
+            scope.rx,
+            ctx.clone(),
+            &deploy_args.filters,
+        )
+        .await?;
+
+        log::info!(
+            mode = scope.mode,
+            rx = scope.rx,
+            score_recalculation = !deploy_args.total_pp_only,
+            total_pp_recalculation = deploy_args.total_pp,
+            matching_scores = matching_scores,
+            matching_beatmaps = matching_beatmaps;
+            "Preview recalculation scope",
+        );
+    }
+
+    log::info!("Preview complete; nothing was recalculated or written");
+    Ok(())
+}
+
+fn dry_run_tracks_score_pp(deploy_args: &DeployArgs) -> bool {
+    deploy_args.dry_run && deploy_args.total_pp && !deploy_args.total_pp_only
+}
+
+async fn validate_dry_run_tracking(
+    deploy_args: &DeployArgs,
+    ctx: Arc<Context>,
+) -> anyhow::Result<()> {
+    if !dry_run_tracks_score_pp(deploy_args) {
+        return Ok(());
+    }
+
+    let mut matching_scores = 0;
+    for scope in recalculation_scopes(deploy_args) {
+        let (scope_scores, _) = count_matching_scores_and_beatmaps(
+            scope.mode,
+            scope.rx,
+            ctx.clone(),
+            &deploy_args.filters,
+        )
+        .await?;
+        matching_scores += scope_scores;
+    }
+
+    if matching_scores > MAX_DRY_RUN_TRACKED_SCORE_PPS {
+        return Err(anyhow!(
+            "DEPLOY_DRY_RUN would need to retain {matching_scores} planned score PP values to simulate player stats; limit is {MAX_DRY_RUN_TRACKED_SCORE_PPS}. Use DEPLOY_PREVIEW=1, narrow the score filters, or dry-run without DEPLOY_TOTAL_PP."
+        ));
+    }
+
+    Ok(())
+}
+
+struct DeployArgs {
+    modes: Vec<i32>,
+    relax_bits: Vec<i32>,
+    total_pp_only: bool,
+    total_pp: bool,
+    preview: bool,
+    dry_run: bool,
+    filters: DeployFilters,
+    options: RunOptions,
+}
 
 #[derive(Clone, Default)]
 struct DeployFilters {
@@ -144,963 +775,6 @@ impl DeployFilters {
             format!("AND {}", conditions.join(" AND "))
         }
     }
-
-    fn score_selection_is_targeted(&self) -> bool {
-        self.pp_zero || self.after_time.is_some()
-    }
-
-    fn status_filters(&self) -> Self {
-        let mut filters = self.clone();
-
-        // If pp=0 scores were just repaired, filtering status recalculation by
-        // pp=0 would miss the beatmaps that need best-score repair.
-        filters.pp_zero = false;
-
-        filters
-    }
-}
-
-fn group_scores_by_mods(vec: Vec<LightweightScore>) -> HashMap<i32, Vec<LightweightScore>> {
-    let mut grouped_map = HashMap::new();
-
-    for item in vec {
-        grouped_map
-            .entry(item.mods)
-            .or_insert_with(Vec::new)
-            .push(item);
-    }
-
-    grouped_map
-}
-
-async fn write_score_pp(
-    score: &LightweightScore,
-    new_pp: f64,
-    scores_table: &str,
-    rx: i32,
-    ctx: Arc<Context>,
-    run: &RecalculationRun,
-) -> anyhow::Result<()> {
-    let new_pp_for_stats = new_pp as f32;
-
-    let rows_affected = if run.dry_run {
-        run.record_score_pp(score.id, new_pp_for_stats).await;
-        0
-    } else {
-        sqlx::query(&format!("UPDATE {} SET pp = ? WHERE id = ?", scores_table))
-            .bind(new_pp)
-            .bind(score.id)
-            .execute(ctx.database.get().await?.deref_mut())
-            .await?
-            .rows_affected()
-    };
-
-    log::info!(
-        score_id = score.id,
-        user_id = score.user_id,
-        beatmap_md5 = score.beatmap_md5.as_str(),
-        beatmap_id = score.beatmap_id,
-        scores_table = scores_table,
-        mode = score.play_mode,
-        rx = rx,
-        mods = score.mods,
-        old_pp = score.pp,
-        new_pp = new_pp,
-        changed = score.pp != new_pp_for_stats,
-        dry_run = run.dry_run,
-        write_skipped = run.dry_run,
-        rows_affected = rows_affected;
-        "Score pp write",
-    );
-
-    Ok(())
-}
-
-async fn recalculate_relax_scores(
-    scores: Vec<LightweightScore>,
-    mods: i32,
-    scores_table: &str,
-    beatmap: &Beatmap,
-    ctx: Arc<Context>,
-    rx: i32,
-    run: &RecalculationRun,
-) -> anyhow::Result<()> {
-    let difficulty_attributes =
-        akatsuki_pp_rs::osu_2019::stars::stars(&beatmap, (mods as u32).into(), None);
-
-    for score in scores {
-        let result =
-            akatsuki_pp_rs::osu_2019::OsuPP::from_attributes(difficulty_attributes.clone())
-                .mods(score.mods as u32)
-                .combo(score.max_combo as u32)
-                .misses(score.count_misses as u32)
-                .accuracy(score.accuracy)
-                .calculate();
-
-        let mut pp = round(result.pp as f32, 2);
-        if pp.is_infinite() || pp.is_nan() {
-            pp = 0.0;
-        }
-
-        write_score_pp(&score, pp as f64, scores_table, rx, ctx.clone(), run).await?;
-    }
-
-    Ok(())
-}
-
-async fn recalculate_scores(
-    mut scores: Vec<LightweightScore>,
-    scores_table: &str,
-    beatmap: &Beatmap,
-    ctx: Arc<Context>,
-    rx: i32,
-    run: &RecalculationRun,
-) -> anyhow::Result<()> {
-    let first_score = scores[0].clone();
-
-    let result = beatmap
-        .performance()
-        .try_mode(match first_score.play_mode {
-            0 => GameMode::Osu,
-            1 => GameMode::Taiko,
-            2 => GameMode::Catch,
-            3 => GameMode::Mania,
-            _ => unreachable!(),
-        })
-        .map_err(|_| {
-            anyhow!(
-                "failed to set mode {} for beatmap {}",
-                first_score.play_mode,
-                first_score.beatmap_id
-            )
-        })?
-        .mods(first_score.mods as u32)
-        .lazer(false)
-        .combo(first_score.max_combo as u32)
-        .misses(first_score.count_misses as u32)
-        .accuracy(first_score.accuracy as f64)
-        .calculate();
-
-    write_score_pp(
-        &first_score,
-        result.pp(),
-        scores_table,
-        rx,
-        ctx.clone(),
-        run,
-    )
-    .await?;
-
-    let difficulty_attributes = result.difficulty_attributes();
-
-    for score in &mut scores[1..] {
-        let result = difficulty_attributes
-            .clone()
-            .performance()
-            .try_mode(match score.play_mode {
-                0 => GameMode::Osu,
-                1 => GameMode::Taiko,
-                2 => GameMode::Catch,
-                3 => GameMode::Mania,
-                _ => unreachable!(),
-            })
-            .map_err(|_| {
-                anyhow!(
-                    "failed to set mode {} for beatmap {}",
-                    score.play_mode,
-                    score.beatmap_id
-                )
-            })?
-            .mods(score.mods as u32)
-            .lazer(false)
-            .combo(score.max_combo as u32)
-            .misses(score.count_misses as u32)
-            .accuracy(score.accuracy as f64)
-            .calculate();
-
-        let mut pp = round(result.pp() as f32, 2);
-        if pp.is_infinite() || pp.is_nan() {
-            pp = 0.0;
-        }
-
-        write_score_pp(score, pp as f64, scores_table, rx, ctx.clone(), run).await?;
-    }
-
-    Ok(())
-}
-
-/// Vanilla pp for scores with the same mods.
-async fn recalculate_vanilla_scores(
-    scores: Vec<LightweightScore>,
-    scores_table: &str,
-    beatmap: &vanilla_pp::Beatmap,
-    ctx: Arc<Context>,
-    run: &RecalculationRun,
-) -> anyhow::Result<()> {
-    let first_score = &scores[0];
-    let difficulty =
-        vanilla_performance::difficulty(beatmap, first_score.play_mode, first_score.mods as u32)?;
-
-    for score in &scores {
-        let play = Play {
-            mods: score.mods as u32,
-            max_combo: score.max_combo as u32,
-            misses: score.count_misses as u32,
-            result: PlayResult::HitCounts {
-                n300: score.count_300 as u32,
-                n100: score.count_100 as u32,
-                n50: score.count_50 as u32,
-                n_geki: score.count_geki as u32,
-                n_katu: score.count_katu as u32,
-                total_score: score.total_score as u32,
-            },
-        };
-        let result = vanilla_performance::performance(difficulty.clone(), &play);
-        let pp = vanilla_performance::stored_value(result.pp());
-
-        write_score_pp(score, pp as f64, scores_table, 0, ctx.clone(), run).await?;
-    }
-
-    Ok(())
-}
-
-async fn recalculate_beatmap(
-    beatmap_md5: String,
-    scores_table: &str,
-    filters: DeployFilters,
-    mode: i32,
-    rx: i32,
-    ctx: Arc<Context>,
-    run: RecalculationRun,
-) -> anyhow::Result<()> {
-    let score_conditions = filters.score_conditions(Some("s"));
-
-    let scores: Vec<LightweightScore> = sqlx::query_as(&format!(
-        "SELECT s.id, s.userid, s.beatmap_md5, s.mods, s.max_combo, s.play_mode, b.beatmap_id, s.pp, s.accuracy, s.completed, s.misses_count, s.300_count, s.100_count, s.50_count, s.gekis_count, s.katus_count, s.score
-        FROM {} s
-        INNER JOIN
-            beatmaps b
-            USING(beatmap_md5)
-        WHERE
-            completed IN (2, 3)
-            AND play_mode = ?
-            AND s.beatmap_md5 = ?
-            {}
-        ORDER BY pp DESC",
-        scores_table, score_conditions,
-    ))
-    .bind(mode)
-    .bind(&beatmap_md5)
-    .fetch_all(ctx.database.get().await?.deref_mut())
-    .await?;
-
-    if scores.is_empty() {
-        return Ok(());
-    }
-
-    let base_score = scores[0].clone();
-    let score_count = scores.len();
-
-    let grouped_scores = group_scores_by_mods(scores);
-
-    let beatmap_bytes =
-        usecases::beatmaps::fetch_beatmap_osu_file(base_score.beatmap_id, ctx.clone())
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to fetch .osu for beatmap_id={} beatmap_md5={}",
-                    base_score.beatmap_id, base_score.beatmap_md5
-                )
-            })?;
-
-    let parse_error = || {
-        format!(
-            "failed to parse .osu for beatmap_id={} beatmap_md5={}",
-            base_score.beatmap_id, base_score.beatmap_md5
-        )
-    };
-
-    if rx == 0 {
-        let beatmap = vanilla_pp::Beatmap::from_bytes(&beatmap_bytes).with_context(parse_error)?;
-
-        for mod_scores in grouped_scores.into_values() {
-            recalculate_vanilla_scores(mod_scores, scores_table, &beatmap, ctx.clone(), &run)
-                .await?;
-        }
-    } else {
-        let beatmap = Beatmap::from_bytes(&beatmap_bytes).with_context(parse_error)?;
-
-        for (mods, mod_scores) in grouped_scores {
-            if mode == 0 && rx == 1 {
-                recalculate_relax_scores(
-                    mod_scores,
-                    mods,
-                    scores_table,
-                    &beatmap,
-                    ctx.clone(),
-                    rx,
-                    &run,
-                )
-                .await?;
-            } else {
-                recalculate_scores(mod_scores, scores_table, &beatmap, ctx.clone(), rx, &run)
-                    .await?;
-            }
-        }
-    }
-
-    log::info!(
-        beatmap_id = base_score.beatmap_id,
-        score_count = score_count,
-        mode = mode,
-        rx = rx,
-        dry_run = run.dry_run;
-        "Recalculated beatmap"
-    );
-
-    Ok(())
-}
-
-async fn recalculate_mode_scores(
-    mode: i32,
-    rx: i32,
-    ctx: Arc<Context>,
-    filters: &DeployFilters,
-    run: RecalculationRun,
-) -> anyhow::Result<()> {
-    let scores_table = match rx {
-        0 => "scores",
-        1 => "scores_relax",
-        2 => "scores_ap",
-        _ => unreachable!(),
-    };
-
-    let score_conditions = filters.score_conditions(Some("s"));
-
-    let beatmap_md5s: Vec<(String,)> = if let Some(mapper_filter) = &filters.mapper_filter {
-        sqlx::query_as(&format!(
-            "SELECT s.beatmap_md5, COUNT(*) AS c FROM {} s INNER JOIN beatmaps b USING(beatmap_md5)
-            WHERE s.completed IN (2, 3) AND s.play_mode = ? {} AND b.file_name LIKE ? GROUP BY s.beatmap_md5 ORDER BY c DESC",
-            scores_table, score_conditions,
-        ))
-        .bind(mode)
-        .bind(format!("%({mapper_filter})%"))
-        .fetch_all(ctx.database.get().await?.deref_mut())
-        .await?
-    } else if let Some(map_filter) = &filters.map_filter {
-        let formatted_beatmap_ids = format!(
-            "({})",
-            map_filter
-                .iter()
-                .map(|map| map.to_string())
-                .collect::<Vec<String>>()
-                .join(",")
-        );
-        sqlx::query_as(&format!(
-            "SELECT s.beatmap_md5, COUNT(*) AS c FROM {} s INNER JOIN beatmaps b USING(beatmap_md5)
-            WHERE s.completed IN (2, 3) AND s.play_mode = ? {} AND b.beatmap_id IN {} GROUP BY s.beatmap_md5 ORDER BY c DESC",
-            scores_table, score_conditions, formatted_beatmap_ids
-        ))
-        .bind(mode)
-        .fetch_all(ctx.database.get().await?.deref_mut())
-        .await?
-    } else {
-        sqlx::query_as(&format!(
-            "SELECT s.beatmap_md5, COUNT(*) AS c FROM {} s WHERE s.completed IN (2, 3) AND s.play_mode = ? {} GROUP BY s.beatmap_md5 ORDER BY c DESC",
-            scores_table, score_conditions,
-        ))
-        .bind(mode)
-        .fetch_all(ctx.database.get().await?.deref_mut())
-        .await?
-    };
-
-    let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_BEATMAP_TASKS));
-
-    let mut futures = FuturesUnordered::new();
-
-    log::info!(
-        beatmaps = beatmap_md5s.len(),
-        mode = mode,
-        rx = rx,
-        dry_run = run.dry_run;
-        "Starting beatmap recalculation"
-    );
-
-    let mut beatmaps_processed = 0;
-    let total_beatmaps = beatmap_md5s.len();
-
-    for (beatmap_md5,) in beatmap_md5s {
-        let semaphore = semaphore.clone();
-        let ctx = ctx.clone();
-        let filters = filters.clone();
-        let run = run.clone();
-        let dry_run = run.dry_run;
-
-        let permit = semaphore.acquire_owned().await?;
-
-        futures.push(tokio::spawn(async move {
-            recalculate_beatmap(
-                beatmap_md5.clone(),
-                scores_table,
-                filters,
-                mode,
-                rx,
-                ctx,
-                run,
-            )
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to recalculate beatmap_md5={} mode={} rx={}",
-                    beatmap_md5, mode, rx
-                )
-            })?;
-            beatmaps_processed += 1;
-
-            drop(permit);
-
-            if beatmaps_processed % 100 == 0 {
-                log::info!(
-                    beatmaps_left = total_beatmaps - beatmaps_processed as usize,
-                    mode = mode,
-                    rx = rx,
-                    dry_run = dry_run,
-                    beatmaps_processed = beatmaps_processed;
-                    "Beatmap recalculation progress",
-                );
-            }
-
-            Ok::<(), anyhow::Error>(())
-        }))
-    }
-
-    while let Some(result) = futures.next().await {
-        match result {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                log::error!(
-                    error = e.to_string();
-                    "Recalculating beatmap failed",
-                );
-            }
-            Err(e) => {
-                log::error!(
-                    error = e.to_string();
-                    "Recalculating beatmap task failed",
-                );
-            }
-        }
-    }
-
-    log::info!(
-        mode = mode,
-        rx = rx,
-        dry_run = run.dry_run;
-        "Beatmap recalculation finished"
-    );
-
-    Ok(())
-}
-
-fn calculate_new_pp(scores: &Vec<LightweightScore>, score_count: i32) -> i32 {
-    let mut total_pp = 0.0;
-
-    for (idx, score) in scores.iter().enumerate() {
-        total_pp += score.pp * 0.95_f32.powi(idx as i32);
-    }
-
-    // bonus pp
-    total_pp += 416.6667 * (1.0 - 0.995_f32.powi(score_count as i32));
-
-    total_pp.round() as i32
-}
-
-async fn recalculate_status(
-    user_id: i32,
-    mode: i32,
-    rx: i32,
-    beatmap_md5: String,
-    ctx: Arc<Context>,
-    run: &RecalculationRun,
-) -> anyhow::Result<Vec<(i64, i32)>> {
-    let scores_table = match rx {
-        0 => "scores",
-        1 => "scores_relax",
-        2 => "scores_ap",
-        _ => unreachable!(),
-    };
-
-    let mut scores: Vec<ScoreStatus> = sqlx::query_as(
-        &format!(
-            "SELECT id, pp, completed FROM {} WHERE userid = ? AND play_mode = ? AND beatmap_md5 = ? AND completed IN (2, 3) ORDER BY pp DESC",
-            scores_table
-        )
-    )
-    .bind(user_id)
-    .bind(mode)
-    .bind(&beatmap_md5)
-    .fetch_all(ctx.database.get().await?.deref_mut())
-    .await?;
-
-    if run.dry_run {
-        for score in &mut scores {
-            if let Some(planned_pp) = run.score_pp(score.id).await {
-                score.pp = planned_pp;
-            }
-        }
-
-        scores.sort_by(|a, b| b.pp.partial_cmp(&a.pp).unwrap_or(Ordering::Equal));
-    }
-
-    let best_id = scores[0].id;
-    let non_bests = scores[1..].to_vec();
-    let mut planned_completed = Vec::new();
-
-    write_score_completed(
-        scores_table,
-        user_id,
-        mode,
-        rx,
-        beatmap_md5.as_str(),
-        best_id,
-        scores[0].completed,
-        3,
-        ctx.clone(),
-        run,
-    )
-    .await?;
-    planned_completed.push((best_id, 3));
-
-    for non_best in non_bests {
-        write_score_completed(
-            scores_table,
-            user_id,
-            mode,
-            rx,
-            beatmap_md5.as_str(),
-            non_best.id,
-            non_best.completed,
-            2,
-            ctx.clone(),
-            run,
-        )
-        .await?;
-        planned_completed.push((non_best.id, 2));
-    }
-
-    Ok(planned_completed)
-}
-
-async fn write_score_completed(
-    scores_table: &str,
-    user_id: i32,
-    mode: i32,
-    rx: i32,
-    beatmap_md5: &str,
-    score_id: i64,
-    old_completed: i32,
-    new_completed: i32,
-    ctx: Arc<Context>,
-    run: &RecalculationRun,
-) -> anyhow::Result<()> {
-    let rows_affected = if run.dry_run {
-        0
-    } else {
-        sqlx::query(&format!(
-            "UPDATE {} SET completed = ? WHERE id = ?",
-            scores_table
-        ))
-        .bind(new_completed)
-        .bind(score_id)
-        .execute(ctx.database.get().await?.deref_mut())
-        .await?
-        .rows_affected()
-    };
-
-    log::info!(
-        score_id = score_id,
-        user_id = user_id,
-        beatmap_md5 = beatmap_md5,
-        scores_table = scores_table,
-        mode = mode,
-        rx = rx,
-        old_completed = old_completed,
-        new_completed = new_completed,
-        changed = old_completed != new_completed,
-        dry_run = run.dry_run,
-        write_skipped = run.dry_run,
-        rows_affected = rows_affected;
-        "Score status write",
-    );
-
-    Ok(())
-}
-
-async fn recalculate_statuses(
-    user_id: i32,
-    mode: i32,
-    rx: i32,
-    ctx: Arc<Context>,
-    filters: &DeployFilters,
-    run: &RecalculationRun,
-) -> anyhow::Result<HashMap<i64, i32>> {
-    let scores_table = match rx {
-        0 => "scores",
-        1 => "scores_relax",
-        2 => "scores_ap",
-        _ => unreachable!(),
-    };
-
-    let score_conditions = filters.score_conditions(Some("s"));
-
-    let beatmap_md5s: Vec<(String,)> = if let Some(mapper_filter) = &filters.mapper_filter {
-        sqlx::query_as(
-            &format!(
-                "SELECT DISTINCT s.beatmap_md5 FROM {} s INNER JOIN beatmaps b USING(beatmap_md5)
-                WHERE s.userid = ? AND s.completed IN (2, 3) AND s.play_mode = ? AND b.file_name LIKE ? {}",
-                scores_table, score_conditions,
-            )
-        )
-            .bind(user_id)
-            .bind(mode)
-            .bind(format!("%({mapper_filter})%"))
-            .fetch_all(ctx.database.get().await?.deref_mut())
-            .await?
-    } else if let Some(map_filter) = &filters.map_filter {
-        let formatted_beatmap_ids = format!(
-            "({})",
-            map_filter
-                .iter()
-                .map(|map| map.to_string())
-                .collect::<Vec<String>>()
-                .join(",")
-        );
-        sqlx::query_as(
-            &format!(
-                "SELECT DISTINCT s.beatmap_md5 FROM {} s INNER JOIN beatmaps b USING(beatmap_md5)
-                WHERE s.userid = ? AND s.completed IN (2, 3) AND s.play_mode = ? AND b.beatmap_id IN {} {}",
-                scores_table, formatted_beatmap_ids, score_conditions
-            )
-        )
-            .bind(user_id)
-            .bind(mode)
-            .fetch_all(ctx.database.get().await?.deref_mut())
-            .await?
-    } else {
-        sqlx::query_as(
-            &format!(
-                "SELECT DISTINCT s.beatmap_md5 FROM {} s WHERE s.userid = ? AND s.completed IN (2, 3) AND s.play_mode = ? {}",
-                scores_table, score_conditions
-            )
-        )
-            .bind(user_id)
-            .bind(mode)
-            .fetch_all(ctx.database.get().await?.deref_mut())
-            .await?
-    };
-
-    let mut planned_completed = HashMap::new();
-
-    for (beatmap_md5,) in beatmap_md5s {
-        for (score_id, completed) in
-            recalculate_status(user_id, mode, rx, beatmap_md5, ctx.clone(), run).await?
-        {
-            if run.dry_run {
-                planned_completed.insert(score_id, completed);
-            }
-        }
-    }
-
-    Ok(planned_completed)
-}
-
-async fn recalculate_user(
-    user_id: i32,
-    mode: i32,
-    rx: i32,
-    ctx: Arc<Context>,
-    filters: &DeployFilters,
-    run: &RecalculationRun,
-) -> anyhow::Result<()> {
-    let planned_completed =
-        recalculate_statuses(user_id, mode, rx, ctx.clone(), filters, run).await?;
-
-    let scores_table = match rx {
-        0 => "scores",
-        1 => "scores_relax",
-        2 => "scores_ap",
-        _ => unreachable!(),
-    };
-
-    let (scores, score_count) = if run.dry_run {
-        let mut scores: Vec<LightweightScore> = sqlx::query_as(
-            &format!(
-                "SELECT s.id, s.userid, s.beatmap_md5, s.mods, s.max_combo, s.play_mode, b.beatmap_id, s.pp, s.accuracy, s.completed, s.misses_count, s.300_count, s.100_count, s.50_count, s.gekis_count, s.katus_count, s.score
-                FROM {} s
-                INNER JOIN
-                    beatmaps b
-                    USING(beatmap_md5)
-                WHERE
-                    userid = ?
-                    AND completed IN (2, 3)
-                    AND play_mode = ?
-                    AND ranked IN (3, 2)",
-                scores_table
-            )
-        )
-        .bind(user_id)
-        .bind(mode)
-        .fetch_all(ctx.database.get().await?.deref_mut())
-        .await?;
-
-        for score in &mut scores {
-            if let Some(planned_pp) = run.score_pp(score.id).await {
-                score.pp = planned_pp;
-            }
-
-            if let Some(planned_completed) = planned_completed.get(&score.id) {
-                score.completed = *planned_completed;
-            }
-        }
-
-        let mut best_scores = scores
-            .into_iter()
-            .filter(|score| score.completed == 3)
-            .collect::<Vec<_>>();
-        best_scores.sort_by(|a, b| b.pp.partial_cmp(&a.pp).unwrap_or(Ordering::Equal));
-
-        let score_count = best_scores.len() as i32;
-        best_scores.truncate(100);
-
-        (best_scores, score_count)
-    } else {
-        let scores: Vec<LightweightScore> = sqlx::query_as(
-            &format!(
-                "SELECT s.id, s.userid, s.beatmap_md5, s.mods, s.max_combo, s.play_mode, b.beatmap_id, s.pp, s.accuracy, s.completed, s.misses_count, s.300_count, s.100_count, s.50_count, s.gekis_count, s.katus_count, s.score
-                FROM {} s
-                INNER JOIN
-                    beatmaps b
-                    USING(beatmap_md5)
-                WHERE
-                    userid = ?
-                    AND completed = 3
-                    AND play_mode = ?
-                    AND ranked IN (3, 2)
-                ORDER BY pp DESC
-                LIMIT 100",
-                scores_table
-            )
-        )
-        .bind(user_id)
-        .bind(mode)
-        .fetch_all(ctx.database.get().await?.deref_mut())
-        .await?;
-
-        let score_count: i32 = sqlx::query_scalar(
-            &format!(
-                "SELECT COUNT(s.id) FROM {} s INNER JOIN beatmaps USING(beatmap_md5) WHERE userid = ? AND completed = 3 AND play_mode = ? AND ranked IN (3, 2) LIMIT 1000",
-                scores_table
-            )
-        )
-            .bind(user_id)
-            .bind(mode)
-            .fetch_one(ctx.database.get().await?.deref_mut())
-            .await?;
-
-        (scores, score_count)
-    };
-
-    let new_pp = calculate_new_pp(&scores, score_count);
-
-    let stats_mode = mode + (4 * rx);
-    let rows_affected = if run.dry_run {
-        0
-    } else {
-        sqlx::query(&format!(
-            "UPDATE user_stats SET pp = ? WHERE user_id = ? AND mode = ?",
-        ))
-        .bind(new_pp)
-        .bind(user_id)
-        .bind(stats_mode)
-        .execute(ctx.database.get().await?.deref_mut())
-        .await?
-        .rows_affected()
-    };
-
-    log::info!(
-        user_id = user_id,
-        mode = mode,
-        rx = rx,
-        stats_mode = stats_mode,
-        new_pp = new_pp,
-        score_count = score_count,
-        dry_run = run.dry_run,
-        write_skipped = run.dry_run,
-        rows_affected = rows_affected;
-        "User total pp write",
-    );
-
-    let (country, user_privileges): (String, i32) =
-        sqlx::query_as("SELECT country, privileges FROM users WHERE id = ?")
-            .bind(user_id)
-            .fetch_one(ctx.database.get().await?.deref_mut())
-            .await?;
-
-    let last_score_time: Option<i32> = sqlx::query_scalar(&format!(
-        "SELECT max(time) FROM {} INNER JOIN beatmaps USING(beatmap_md5)
-            WHERE userid = ? AND completed = 3 AND ranked IN (2, 3) AND play_mode = ?
-            ORDER BY pp DESC LIMIT 100",
-        scores_table
-    ))
-    .bind(user_id)
-    .bind(mode)
-    .fetch_optional(ctx.database.get().await?.deref_mut())
-    .await?;
-
-    let inactive_days = match last_score_time {
-        Some(time) => {
-            ((SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)?
-                .as_secs() as i32)
-                - time)
-                / 60
-                / 60
-                / 24
-        }
-        None => 60,
-    };
-
-    // unrestricted, and set a score in the past 2 months
-    if user_privileges & 1 > 0 && inactive_days < 60 {
-        let redis_leaderboard = match rx {
-            0 => "leaderboard".to_string(),
-            1 => "relaxboard".to_string(),
-            2 => "autoboard".to_string(),
-            _ => unreachable!(),
-        };
-
-        let stats_prefix = match mode {
-            0 => "std",
-            1 => "taiko",
-            2 => "ctb",
-            3 => "mania",
-            _ => unreachable!(),
-        };
-
-        let global_key = format!("ripple:{}:{}", redis_leaderboard, stats_prefix);
-        let country_key = format!(
-            "ripple:{}:{}:{}",
-            redis_leaderboard,
-            stats_prefix,
-            country.to_lowercase()
-        );
-
-        let mut redis_connection = if run.dry_run {
-            None
-        } else {
-            Some(ctx.redis.get_multiplexed_async_connection().await?)
-        };
-
-        for redis_key in [&global_key, &country_key] {
-            if let Some(redis_connection) = redis_connection.as_mut() {
-                let _: () = redis_connection
-                    .zadd(redis_key.as_str(), user_id.to_string(), new_pp)
-                    .await?;
-            }
-
-            log::info!(
-                user_id = user_id,
-                mode = mode,
-                rx = rx,
-                redis_key = redis_key.as_str(),
-                new_pp = new_pp,
-                dry_run = run.dry_run,
-                write_skipped = run.dry_run;
-                "Redis leaderboard write",
-            );
-        }
-    }
-
-    if !run.dry_run {
-        let mut redis_connection = ctx.redis.get_multiplexed_async_connection().await?;
-        let _: () = redis_connection
-            .publish("peppy:update_cached_stats", user_id)
-            .await?;
-    }
-
-    log::info!(
-        user_id = user_id,
-        mode = mode,
-        rx = rx,
-        dry_run = run.dry_run,
-        write_skipped = run.dry_run;
-        "Cached stats publish",
-    );
-
-    Ok(())
-}
-
-async fn recalculate_mode_users(
-    mode: i32,
-    rx: i32,
-    ctx: Arc<Context>,
-    filters: &DeployFilters,
-    affected_user_ids: Option<Vec<i32>>,
-    run: RecalculationRun,
-) -> anyhow::Result<()> {
-    let user_ids: Vec<i32> = if let Some(user_ids) = affected_user_ids {
-        user_ids
-    } else {
-        sqlx::query_scalar(&format!("SELECT id FROM users"))
-            .fetch_all(ctx.database.get().await?.deref_mut())
-            .await?
-    };
-    let status_filters = filters.status_filters();
-
-    let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_TASKS));
-
-    let mut users_recalculated = 0usize;
-
-    for user_id_chunk in user_ids.chunks(BATCH_SIZE as usize) {
-        let mut futures = FuturesUnordered::new();
-
-        for &user_id in user_id_chunk {
-            let semaphore = semaphore.clone();
-            let ctx = ctx.clone();
-            let filters = status_filters.clone();
-            let run = run.clone();
-
-            let permit = semaphore.acquire_owned().await?;
-
-            futures.push(tokio::spawn(async move {
-                recalculate_user(user_id, mode, rx, ctx, &filters, &run).await?;
-                drop(permit);
-                Ok::<(), anyhow::Error>(())
-            }))
-        }
-
-        while let Some(result) = futures.next().await {
-            if let Err(e) = result {
-                log::error!(
-                    error = e.to_string();
-                    "Processing user failed",
-                );
-            }
-        }
-
-        users_recalculated += user_id_chunk.len();
-
-        log::info!(
-            users_left = user_ids.len().saturating_sub(users_recalculated),
-            mode = mode,
-            rx = rx,
-            dry_run = run.dry_run,
-            users_recalculated = users_recalculated;
-            "Processed users",
-        );
-    }
-
-    Ok(())
 }
 
 async fn find_affected_user_ids(
@@ -1216,110 +890,6 @@ async fn count_matching_scores_and_beatmaps(
     Ok(counts)
 }
 
-async fn count_all_users(ctx: Arc<Context>) -> anyhow::Result<i64> {
-    sqlx::query_scalar("SELECT COUNT(*) FROM users")
-        .fetch_one(ctx.database.get().await?.deref_mut())
-        .await
-        .map_err(Into::into)
-}
-
-fn recalculation_scopes(deploy_args: &DeployArgs) -> Vec<(i32, i32)> {
-    let mut scopes = Vec::new();
-
-    for mode in &deploy_args.modes {
-        let mode = *mode;
-        let rx = vec![0, 1, 2].contains(&mode);
-        let ap = mode == 0;
-
-        if rx || ap {
-            for rx in &deploy_args.relax_bits {
-                scopes.push((mode, *rx));
-            }
-        } else {
-            scopes.push((mode, 0));
-        }
-    }
-
-    scopes
-}
-
-async fn preview_recalculation(deploy_args: &DeployArgs, ctx: Arc<Context>) -> anyhow::Result<()> {
-    for (mode, rx) in recalculation_scopes(deploy_args) {
-        let (matching_scores, matching_beatmaps) =
-            count_matching_scores_and_beatmaps(mode, rx, ctx.clone(), &deploy_args.filters).await?;
-        let affected_users = if deploy_args.filters.score_selection_is_targeted() {
-            find_affected_user_ids(mode, rx, ctx.clone(), &deploy_args.filters)
-                .await?
-                .len() as i64
-        } else if deploy_args.total_pp {
-            count_all_users(ctx.clone()).await?
-        } else {
-            0
-        };
-
-        log::info!(
-            mode = mode,
-            rx = rx,
-            score_recalculation = !deploy_args.total_pp_only,
-            total_pp_recalculation = deploy_args.total_pp,
-            matching_scores = matching_scores,
-            matching_beatmaps = matching_beatmaps,
-            affected_users = affected_users;
-            "Preview recalculation scope",
-        );
-    }
-
-    log::info!(
-        "Preview complete; no score, status, stats, leaderboard, or cache work was performed"
-    );
-
-    Ok(())
-}
-
-fn dry_run_tracks_score_pp(deploy_args: &DeployArgs) -> bool {
-    deploy_args.dry_run && deploy_args.total_pp && !deploy_args.total_pp_only
-}
-
-async fn validate_dry_run_tracking(
-    deploy_args: &DeployArgs,
-    ctx: Arc<Context>,
-) -> anyhow::Result<()> {
-    if !dry_run_tracks_score_pp(deploy_args) {
-        return Ok(());
-    }
-
-    let mut matching_scores = 0;
-    for (mode, rx) in recalculation_scopes(deploy_args) {
-        let (scope_scores, _) =
-            count_matching_scores_and_beatmaps(mode, rx, ctx.clone(), &deploy_args.filters).await?;
-        matching_scores += scope_scores;
-    }
-
-    if matching_scores > MAX_DRY_RUN_TRACKED_SCORE_PPS {
-        return Err(anyhow!(
-            "DEPLOY_DRY_RUN would need to retain {matching_scores} planned score PP values to simulate user totals; limit is {MAX_DRY_RUN_TRACKED_SCORE_PPS}. Use DEPLOY_PREVIEW=1, narrow the score filters, or dry-run the score and total-PP phases separately."
-        ));
-    }
-
-    log::info!(
-        matching_scores = matching_scores,
-        max_tracked_score_pp = MAX_DRY_RUN_TRACKED_SCORE_PPS;
-        "Dry run will retain planned score PP values for user-total simulation",
-    );
-
-    Ok(())
-}
-
-struct DeployArgs {
-    modes: Vec<i32>,
-    relax_bits: Vec<i32>,
-    total_pp_only: bool,
-    total_pp: bool,
-    preview: bool,
-    dry_run: bool,
-    filters: DeployFilters,
-}
-
 fn deploy_after_time_from_env() -> anyhow::Result<Option<i32>> {
     let after_time_str = std::env::var("DEPLOY_AFTER_TIME").ok();
     let after_date_str = std::env::var("DEPLOY_AFTER_DATE").ok();
@@ -1403,6 +973,7 @@ fn deploy_args_from_env() -> anyhow::Result<DeployArgs> {
         total_pp: total_pp_str.to_lowercase().trim() == "1",
         preview,
         dry_run,
+        options: RunOptions::from_env()?,
         filters: DeployFilters {
             mods_filter: mods_filter_str
                 .map(|mods| mods.trim().parse::<i32>().expect("failed to parse mods")),
@@ -1586,6 +1157,7 @@ fn deploy_args_from_input() -> anyhow::Result<DeployArgs> {
         total_pp: total,
         preview: false,
         dry_run: false,
+        options: RunOptions::interactive_defaults(),
         filters: DeployFilters {
             mods_filter: mods_value,
             neq_mods_filter: neq_mods_value,
@@ -1604,147 +1176,4 @@ fn retrieve_deploy_args() -> anyhow::Result<DeployArgs> {
     } else {
         deploy_args_from_input()
     }
-}
-
-pub async fn serve(context: Context) -> anyhow::Result<()> {
-    let deploy_args = retrieve_deploy_args()?;
-
-    let context_arc = Arc::new(context);
-    let mut affected_users_by_scope = HashMap::new();
-    let run = RecalculationRun::new(deploy_args.dry_run, dry_run_tracks_score_pp(&deploy_args));
-
-    if deploy_args.preview {
-        preview_recalculation(&deploy_args, context_arc).await?;
-        return Ok(());
-    }
-
-    validate_dry_run_tracking(&deploy_args, context_arc.clone()).await?;
-
-    if run.dry_run {
-        log::info!("Dry run started; score, status, stats, leaderboard, and cache writes will be logged but not performed");
-    }
-
-    if !deploy_args.total_pp_only {
-        for mode in &deploy_args.modes {
-            let mode = mode.clone();
-
-            let rx = vec![0, 1, 2].contains(&mode);
-            let ap = mode == 0;
-
-            if rx || ap {
-                for rx in &deploy_args.relax_bits {
-                    if deploy_args.filters.score_selection_is_targeted() {
-                        let affected_user_ids = find_affected_user_ids(
-                            mode,
-                            *rx,
-                            context_arc.clone(),
-                            &deploy_args.filters,
-                        )
-                        .await?;
-                        affected_users_by_scope.insert((mode, *rx), affected_user_ids);
-                    }
-
-                    recalculate_mode_scores(
-                        mode,
-                        rx.clone(),
-                        context_arc.clone(),
-                        &deploy_args.filters,
-                        run.clone(),
-                    )
-                    .await?;
-                }
-            } else {
-                if deploy_args.filters.score_selection_is_targeted() {
-                    let affected_user_ids =
-                        find_affected_user_ids(mode, 0, context_arc.clone(), &deploy_args.filters)
-                            .await?;
-                    affected_users_by_scope.insert((mode, 0), affected_user_ids);
-                }
-
-                recalculate_mode_scores(
-                    mode,
-                    0,
-                    context_arc.clone(),
-                    &deploy_args.filters,
-                    run.clone(),
-                )
-                .await?;
-            }
-        }
-    }
-
-    if !deploy_args.total_pp {
-        if run.dry_run {
-            log::info!("Dry run complete; no score, status, stats, leaderboard, or cache writes were performed");
-        }
-        return Ok(());
-    }
-
-    for mode in &deploy_args.modes {
-        let mode = mode.clone();
-
-        let rx = vec![0, 1, 2].contains(&mode);
-        let ap = mode == 0;
-
-        if rx || ap {
-            for rx in &deploy_args.relax_bits {
-                let affected_user_ids = if deploy_args.filters.score_selection_is_targeted() {
-                    if let Some(affected_user_ids) = affected_users_by_scope.get(&(mode, *rx)) {
-                        Some(affected_user_ids.clone())
-                    } else {
-                        Some(
-                            find_affected_user_ids(
-                                mode,
-                                *rx,
-                                context_arc.clone(),
-                                &deploy_args.filters,
-                            )
-                            .await?,
-                        )
-                    }
-                } else {
-                    None
-                };
-
-                recalculate_mode_users(
-                    mode,
-                    rx.clone(),
-                    context_arc.clone(),
-                    &deploy_args.filters,
-                    affected_user_ids,
-                    run.clone(),
-                )
-                .await?;
-            }
-        } else {
-            let affected_user_ids = if deploy_args.filters.score_selection_is_targeted() {
-                if let Some(affected_user_ids) = affected_users_by_scope.get(&(mode, 0)) {
-                    Some(affected_user_ids.clone())
-                } else {
-                    Some(
-                        find_affected_user_ids(mode, 0, context_arc.clone(), &deploy_args.filters)
-                            .await?,
-                    )
-                }
-            } else {
-                None
-            };
-
-            recalculate_mode_users(
-                mode,
-                0,
-                context_arc.clone(),
-                &deploy_args.filters,
-                affected_user_ids,
-                run.clone(),
-            )
-            .await?;
-        }
-    }
-
-    if run.dry_run {
-        log::info!("Dry run complete; no score, status, stats, leaderboard, or cache writes were performed");
-    }
-
-    Ok(())
 }
