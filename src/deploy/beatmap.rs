@@ -41,6 +41,8 @@ pub struct BeatmapScore {
     #[sqlx(rename = "score")]
     pub total_score: i32,
     pub privileges: i32,
+    /// The variants the player is exempt from automatic restriction in: 1 vanilla, 2 relax, 4 autopilot
+    pub whitelist: i32,
     /// Whether the run's filters select this score for new pp
     pub selected: bool,
 }
@@ -71,6 +73,9 @@ pub struct BeatmapOutcome {
     /// Players with no single stored best here, whose ranked score and grades were left alone
     pub inconsistent_bests: usize,
     pub changed_first_place: bool,
+    /// Scores whose new pp reaches the pp at which score-service would have restricted their
+    /// public player on submission, when their stored pp didn't
+    pub scores_reaching_cap: usize,
     /// The new holder's score id is already another variant's first place. `scores_first` holds a
     /// score id once, and vanilla and relax score ids overlap, so this one is left unchanged.
     pub first_place_conflict: bool,
@@ -143,6 +148,7 @@ pub async fn recalculate_beatmap(
         "SELECT s.id, s.userid, b.beatmap_id, b.ranked, s.mods, s.max_combo, s.pp, s.accuracy,
             s.completed, s.time, s.misses_count, s.300_count, s.100_count, s.50_count,
             s.gekis_count, s.katus_count, s.score, COALESCE(u.privileges, 0) AS privileges,
+            COALESCE(u.whitelist, 0) AS whitelist,
             (TRUE {selected}) AS selected
         FROM {table} s
         INNER JOIN beatmaps b USING(beatmap_md5)
@@ -191,6 +197,9 @@ pub async fn recalculate_beatmap(
         ..Default::default()
     };
 
+    outcome.scores_reaching_cap =
+        flag_scores_reaching_cap(scope, beatmap_md5, &scores, &plan.pp_changes, run);
+
     let first_place_change = match plan.first_place {
         FirstPlaceRule::NoLeaderboard => None,
         FirstPlaceRule::Holder(holder) => {
@@ -235,6 +244,47 @@ pub async fn recalculate_beatmap(
     }
 
     Ok(outcome)
+}
+
+/// Logs each score whose new pp reaches score-service's automatic-restriction cap for a public,
+/// non-exempt player on a ranked beatmap, when its stored pp didn't: score-service would have
+/// restricted the player had the score been submitted with this pp. Returns how many there are.
+fn flag_scores_reaching_cap(
+    scope: Scope,
+    beatmap_md5: &str,
+    scores: &[BeatmapScore],
+    pp_changes: &[Change<f32>],
+    run: &RecalculationRun,
+) -> usize {
+    let caps = &run.pp_caps[&scope.mode];
+    let exempt = 1 << scope.rx;
+    let mut flagged = 0;
+    for change in pp_changes {
+        let Some(score) = scores.iter().find(|score| score.id == change.score_id) else {
+            continue;
+        };
+        let cap = caps.cap(scope.rx, score.mods);
+        if rules::is_ranked(score.ranked)
+            && score.privileges & 1 != 0
+            && score.whitelist & exempt == 0
+            && change.new >= cap
+            && change.old < cap
+        {
+            flagged += 1;
+            log::warn!(
+                beatmap_md5 = beatmap_md5,
+                mode = scope.mode,
+                rx = scope.rx,
+                score_id = score.id,
+                user_id = score.user_id,
+                old_pp = change.old,
+                new_pp = change.new,
+                cap = cap;
+                "Score reaches the automatic restriction cap",
+            );
+        }
+    }
+    flagged
 }
 
 /// Decides each score's pp and status, the stats a moved best moves, and who should hold the
@@ -623,6 +673,7 @@ mod tests {
             count_katu: 0,
             total_score,
             privileges: 3,
+            whitelist: 0,
             selected: true,
         }
     }

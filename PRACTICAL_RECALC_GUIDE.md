@@ -19,6 +19,11 @@ For each scope (a mode with vanilla, relax or autopilot), it:
 
    Only rows that change are written.
 
+   A score whose new pp reaches the pp at which score-service would restrict its public player on
+   submission (`pp_limits`, unless the player is exempt in `users.whitelist`), when its stored pp
+   didn't, is logged as `Score reaches the automatic restriction cap` and counted; the run doesn't
+   restrict anyone. A dry run lists them before the real run.
+
    A beatmap whose `.osu` file is another version than its scores were set on fails, and its
    scores keep their pp. Scores on a beatmap the `beatmaps` table has no row for are counted as
    `unknown_beatmaps` and left as they are.
@@ -144,7 +149,8 @@ DEPLOY_MODES=0 DEPLOY_RELAX_BITS=0 DEPLOY_MAP_FILTER=75 DEPLOY_TOTAL_PP=1 \
 Every 1,000 beatmaps the run logs `Beatmap recalculation progress` with the beatmaps left, the
 rate, the minutes left and the changes so far. Each beatmap that changed logs one `Recalculated
 beatmap` line. Each scope ends with `Beatmap recalculation finished`, the run with `Recalculation
-finished`.
+finished`. Every score that reaches the automatic restriction cap logs a warning with its score id,
+player and pp; review them before or after the run.
 
 ## When something goes wrong
 

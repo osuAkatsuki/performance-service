@@ -110,6 +110,8 @@ type PlannedChanges = HashMap<i64, (Option<f32>, Option<i32>)>;
 pub struct RecalculationRun {
     dry_run: bool,
     osu_files: OsuFiles,
+    /// score-service's automatic-restriction caps, by mode
+    pp_caps: HashMap<i32, PpCaps>,
     /// In a dry run, the pp and statuses it would have written, for the players' stats
     planned: Option<Mutex<PlannedChanges>>,
     change_log: Option<ChangeLog>,
@@ -154,6 +156,57 @@ impl RecalculationRun {
             None => (None, None),
         }
     }
+}
+
+/// The pp at which score-service restricts a submitting player automatically (`pp_limits`), in
+/// one mode. score-service-rs `src/usecases/performance_caps.rs` picks the cap the same way.
+#[derive(sqlx::FromRow)]
+pub struct PpCaps {
+    gamemode: i64,
+    pp: i64,
+    relax_pp: i64,
+    autopilot_pp: i64,
+    flashlight_pp: i64,
+    relax_flashlight_pp: i64,
+    autopilot_flashlight_pp: i64,
+}
+
+impl PpCaps {
+    pub fn cap(&self, rx: i32, mods: i32) -> f32 {
+        let flashlight = mods & FLASHLIGHT != 0;
+        let cap = match (rx, flashlight) {
+            (0, false) => self.pp,
+            (0, true) => self.flashlight_pp,
+            (1, false) => self.relax_pp,
+            (1, true) => self.relax_flashlight_pp,
+            (_, false) => self.autopilot_pp,
+            (_, true) => self.autopilot_flashlight_pp,
+        };
+        cap as f32
+    }
+}
+
+const FLASHLIGHT: i32 = 1 << 10;
+
+async fn load_pp_caps(scopes: &[Scope], ctx: Arc<Context>) -> anyhow::Result<HashMap<i32, PpCaps>> {
+    let caps: Vec<PpCaps> = sqlx::query_as(
+        "SELECT CAST(gamemode AS SIGNED) AS gamemode, CAST(pp AS SIGNED) AS pp,
+            CAST(relax_pp AS SIGNED) AS relax_pp, CAST(autopilot_pp AS SIGNED) AS autopilot_pp,
+            CAST(flashlight_pp AS SIGNED) AS flashlight_pp,
+            CAST(relax_flashlight_pp AS SIGNED) AS relax_flashlight_pp,
+            CAST(autopilot_flashlight_pp AS SIGNED) AS autopilot_flashlight_pp
+        FROM pp_limits",
+    )
+    .fetch_all(ctx.database.get().await?.deref_mut())
+    .await?;
+    let caps: HashMap<i32, PpCaps> = caps
+        .into_iter()
+        .map(|caps| (caps.gamemode as i32, caps))
+        .collect();
+    if let Some(scope) = scopes.iter().find(|scope| !caps.contains_key(&scope.mode)) {
+        return Err(anyhow!("pp_limits has no row for mode {}", scope.mode));
+    }
+    Ok(caps)
 }
 
 /// A tab-separated record of every change a run writes, with the old values, to undo it.
@@ -345,6 +398,7 @@ struct ScopeTotals {
     inconsistent_bests: usize,
     changed_first_places: usize,
     first_place_conflicts: usize,
+    scores_reaching_cap: usize,
     unknown_beatmaps: usize,
     failed: Vec<(String, String)>,
 }
@@ -360,6 +414,7 @@ impl ScopeTotals {
         self.inconsistent_bests += outcome.inconsistent_bests;
         self.changed_first_places += usize::from(outcome.changed_first_place);
         self.first_place_conflicts += usize::from(outcome.first_place_conflict);
+        self.scores_reaching_cap += outcome.scores_reaching_cap;
         self.unknown_beatmaps += usize::from(outcome.unknown_beatmap);
     }
 }
@@ -611,6 +666,7 @@ pub async fn serve(context: Context) -> anyhow::Result<()> {
     let run = Arc::new(RecalculationRun {
         dry_run: deploy_args.dry_run,
         osu_files: OsuFiles::new(options.osu_dir.clone()),
+        pp_caps: load_pp_caps(&recalculation_scopes(&deploy_args), ctx.clone()).await?,
         planned: dry_run_plans_scores(&deploy_args).then(|| Mutex::new(HashMap::new())),
         change_log: options
             .changes_file
@@ -705,6 +761,7 @@ pub async fn serve(context: Context) -> anyhow::Result<()> {
                 inconsistent_bests = totals.inconsistent_bests,
                 changed_first_places = totals.changed_first_places,
                 first_place_conflicts = totals.first_place_conflicts,
+                scores_reaching_cap = totals.scores_reaching_cap,
                 unknown_beatmaps = totals.unknown_beatmaps,
                 affected_players = totals.affected_users.len(),
                 failed_beatmaps = totals.failed.len(),
