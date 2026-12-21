@@ -359,7 +359,7 @@ Or with a play's hit counts, as score-service sends submitted plays. A request m
 
 ## PP Calculation Algorithm
 
-- **Vanilla** (no relax or autopilot), every mode: osu!'s live calculation, from the `vanilla-pp` crate (osuAkatsuki/akatsuki-pp-rs on the `upstream-pp-update` branch), in `usecases::vanilla_performance`. It uses a play's hit counts and total score when given all of them, otherwise its accuracy.
+- **Vanilla** (no relax or autopilot), every mode: osu!'s live calculation, from the `vanilla-pp` crate (osuAkatsuki/akatsuki-pp-rs on the `vanilla` branch), in `usecases::vanilla_performance`. It uses a play's hit counts and total score when given all of them, otherwise its accuracy.
 - **osu!std Relax**: `akatsuki_pp_rs::osu_2019::OsuPP` (2019 algorithm), from the accuracy when given, otherwise the hit counts.
 - **Relax taiko/catch and Autopilot**: `akatsuki_pp_rs` via `beatmap.performance()`, from the accuracy when given, otherwise the hit counts.
 
