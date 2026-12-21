@@ -128,7 +128,7 @@ struct Plan {
     affected_users: Vec<i32>,
     /// Bests that moved to another score, or that a player got here for the first time
     moved_bests: usize,
-    /// Players without a single stored best here: their statuses are fixed, but which old best
+    /// Players with more than one stored best here: their statuses are fixed, but which old best
     /// their stats counted is unknown, so their ranked score and grades are left alone
     inconsistent_best_users: Vec<i32>,
 }
@@ -197,7 +197,7 @@ pub async fn recalculate_beatmap(
             mode = scope.mode,
             rx = scope.rx,
             user_id = user_id;
-            "Player had no single best on the beatmap: statuses fixed, ranked score and grades left as they are",
+            "Player had more than one best on the beatmap: statuses fixed, ranked score and grades left as they are",
         );
     }
     let mut outcome = BeatmapOutcome {
@@ -362,6 +362,7 @@ fn plan(scope: Scope, scores: &[BeatmapScore], new_pp: &HashMap<i64, f32>) -> Pl
         let stored_bests: Vec<&&BeatmapScore> =
             user_scores.iter().filter(|s| s.completed == 3).collect();
         let old_best = match stored_bests.as_slice() {
+            [] => None,
             [old_best] => Some(old_best),
             _ => {
                 inconsistent_best_users.push(user_id);
@@ -788,6 +789,30 @@ mod tests {
         assert_eq!(
             (plan.moved_bests, plan.inconsistent_best_users),
             (0, vec![10])
+        );
+    }
+
+    #[test]
+    fn a_players_first_best_adds_its_ranked_score_and_grade() {
+        let scores = [score(1, 10, 0.0, 1000, 2)];
+        let plan = plan(VANILLA_STANDARD, &scores, &HashMap::from([(1, 120.0)]));
+
+        assert_eq!(
+            plan.status_changes,
+            vec![Change {
+                score_id: 1,
+                old: 2,
+                new: 3
+            }]
+        );
+        assert_eq!(
+            plan.stats_changes,
+            vec![StatsChange {
+                user_id: 10,
+                ranked_score: 1000,
+                old_grade: None,
+                new_grade: Grade::X,
+            }]
         );
     }
 
