@@ -195,8 +195,13 @@ fn vanilla_response(
     let result = vanilla_performance::performance(difficulty, play);
 
     let (ar, od) = match &result {
-        vanilla_pp::any::PerformanceAttributes::Osu(osu) => {
-            (osu.difficulty.ar as f32, osu.difficulty.od() as f32)
+        vanilla_pp::any::PerformanceAttributes::Osu(_) => {
+            let adjusted = beatmap
+                .attributes()
+                .mods(play.mods)
+                .build()
+                .apply_clock_rate();
+            (adjusted.ar as f32, adjusted.od as f32)
         }
         _ => (0.0, 0.0),
     };
@@ -238,6 +243,26 @@ impl CalculateRequest {
 const RX: i32 = 1 << 7;
 const AP: i32 = 1 << 13;
 
+#[derive(Debug, PartialEq)]
+enum Calculator {
+    /// osu!standard relax: `osu_2019`
+    StandardRelax,
+    /// Relax taiko and catch, and autopilot: akatsuki-pp
+    RelaxOrAutopilot,
+    /// Plays without relax or autopilot: osu!'s live calculation
+    Vanilla,
+}
+
+fn calculator(mode: i32, mods: i32) -> Calculator {
+    if mods & RX > 0 && mode == 0 {
+        Calculator::StandardRelax
+    } else if mods & (RX | AP) > 0 {
+        Calculator::RelaxOrAutopilot
+    } else {
+        Calculator::Vanilla
+    }
+}
+
 async fn calculate_play(
     Extension(ctx): Extension<Arc<Context>>,
     Json(requests): Json<Vec<CalculateRequest>>,
@@ -246,7 +271,18 @@ async fn calculate_play(
 
     for request in requests {
         // Relax and autopilot use the accuracy when there is one, vanilla its hit counts.
-        let raw_result = if request.mods & (RX | AP) > 0 {
+        let calculator = calculator(request.mode, request.mods);
+        let raw_result = if calculator == Calculator::Vanilla {
+            let Some(play) = request.vanilla_play() else {
+                return Ok((
+                    StatusCode::BAD_REQUEST,
+                    "you must pass accuracy or hit results (count_300, count_100, count_50, count_geki, count_katu, total_score)",
+                )
+                    .into_response());
+            };
+
+            calculate_vanilla_pp(&request, &play, ctx.clone()).await
+        } else {
             let have_hit_statistics = request.count_300.is_some()
                 && request.count_100.is_some()
                 && request.count_50.is_some();
@@ -259,21 +295,11 @@ async fn calculate_play(
                     .into_response());
             }
 
-            if request.mods & RX > 0 && request.mode == 0 {
+            if calculator == Calculator::StandardRelax {
                 calculate_relax_pp(&request, ctx.clone()).await
             } else {
                 calculate_rosu_pp(&request, ctx.clone()).await
             }
-        } else {
-            let Some(play) = request.vanilla_play() else {
-                return Ok((
-                    StatusCode::BAD_REQUEST,
-                    "you must pass accuracy or hit results (count_300, count_100, count_50, count_geki, count_katu, total_score)",
-                )
-                    .into_response());
-            };
-
-            calculate_vanilla_pp(&request, &play, ctx.clone()).await
         };
 
         let result = match raw_result {
@@ -303,7 +329,7 @@ async fn calculate_play(
 
 #[cfg(test)]
 mod tests {
-    use super::vanilla_response;
+    use super::{calculator, vanilla_response, CalculateRequest, Calculator, AP, RX};
     use crate::usecases::vanilla_performance::{Play, PlayResult};
 
     /// A small osu!standard map written for these tests: streams, jumps, sliders and a spinner.
@@ -334,5 +360,86 @@ mod tests {
             (default_keys.stars, default_keys.pp, default_keys.max_combo),
             (3.25, 97.35, 213)
         );
+    }
+
+    fn request(mode: i32, accuracy: Option<f32>, hits: Option<[i32; 6]>) -> CalculateRequest {
+        let hit = |i: usize| hits.map(|hits| hits[i]);
+        CalculateRequest {
+            beatmap_id: 0,
+            beatmap_md5: String::new(),
+            mode,
+            mods: 0,
+            max_combo: 0,
+            accuracy,
+            count_300: hit(0),
+            count_100: hit(1),
+            count_50: hit(2),
+            count_geki: hit(3),
+            count_katu: hit(4),
+            miss_count: 0,
+            total_score: hit(5),
+        }
+    }
+
+    // osu!'s value: `simulate mania synthetic.osu -m CL --greats 30 --goods 10 --oks 5 --mehs 2 --misses 3`
+    #[test]
+    fn mania_plays_count_their_320s_and_200s() {
+        let mut request = request(3, Some(90.0), Some([30, 5, 2, 108, 10, 0]));
+        request.miss_count = 3;
+        let play = request.vanilla_play().unwrap();
+
+        let response = vanilla_response(SYNTHETIC_MAP, 3, &play).unwrap();
+        assert_eq!((response.stars, response.pp), (3.25, 54.99));
+    }
+
+    // osu!'s values: `simulate osu synthetic.osu -m CL --combo 60 --goods 5 --mehs 1 --misses 1
+    // --legacy-total-score 500000`, which gives 343.37 pp without the total score.
+    #[test]
+    fn standard_plays_estimate_slider_breaks_from_their_total_score() {
+        let mut request = request(0, Some(95.0), Some([90, 5, 1, 0, 0, 500_000]));
+        request.max_combo = 60;
+        request.miss_count = 1;
+        let play = request.vanilla_play().unwrap();
+
+        let response = vanilla_response(SYNTHETIC_MAP, 0, &play).unwrap();
+        assert_eq!((response.stars, response.pp), (7.76, 357.3));
+    }
+
+    #[test]
+    fn vanilla_plays_use_all_their_hit_results_or_else_their_accuracy() {
+        let with_hits = request(0, Some(95.0), Some([90, 5, 1, 0, 0, 500_000]));
+        assert!(matches!(
+            with_hits.vanilla_play().unwrap().result,
+            PlayResult::HitCounts { .. }
+        ));
+
+        let mut partial_hits = with_hits;
+        partial_hits.total_score = None;
+        assert!(matches!(
+            partial_hits.vanilla_play().unwrap().result,
+            PlayResult::Accuracy(_)
+        ));
+
+        partial_hits.accuracy = None;
+        assert!(partial_hits.vanilla_play().is_none());
+    }
+
+    #[test]
+    fn only_relax_and_autopilot_leave_osus_calculation() {
+        for mode in 0..4 {
+            assert_eq!(calculator(mode, 0), Calculator::Vanilla);
+            assert_eq!(calculator(mode, 1 << 15), Calculator::Vanilla);
+        }
+        assert_eq!(calculator(0, RX), Calculator::StandardRelax);
+        assert_eq!(calculator(1, RX), Calculator::RelaxOrAutopilot);
+        assert_eq!(calculator(2, RX), Calculator::RelaxOrAutopilot);
+        assert_eq!(calculator(0, AP), Calculator::RelaxOrAutopilot);
+    }
+
+    // The map's own OverallDifficulty is 8, ApproachRate 9.
+    #[test]
+    fn standard_plays_report_the_maps_od_and_ar_adjusted_for_mods() {
+        let plain = vanilla_response(SYNTHETIC_MAP, 0, &perfect_play(0, 105)).unwrap();
+        assert_eq!((plain.od, plain.ar), (8.0, 9.0));
     }
 }
