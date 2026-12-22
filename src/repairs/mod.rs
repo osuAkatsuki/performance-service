@@ -9,6 +9,7 @@ mod outdated_beatmaps;
 mod queue;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::context::Context;
 use crate::deploy::beatmap::BeatmapRepair;
@@ -19,6 +20,9 @@ use queue::RepairQueue;
 
 pub use queue::serve;
 
+/// A submission that read the player or the beatmap before it changed may not have stored its score
+/// yet when the job starts. This gives it time to, so that the job sees it.
+const SUBMISSION_GRACE: Duration = Duration::from_secs(3);
 /// A player can hold tens of thousands of first places. A job repairs this many beatmaps and queues
 /// the rest as a new one, so that others get their turn and none reaches RabbitMQ's 30 minutes.
 const MAX_BEATMAPS_PER_JOB: usize = 2000;
@@ -33,6 +37,15 @@ pub enum RepairJob {
     Player { user_id: i32 },
     /// The player's best score on some beatmap changed. Beatmap and player jobs queue these.
     PlayerStats { user_id: i32, mode: i32, rx: i32 },
+}
+
+/// Whose stats a beatmap's repair queues, of the players whose best it moves.
+#[derive(Clone, Copy)]
+enum StatsOf {
+    /// The caller queues everyone's
+    Nobody,
+    /// The caller rebuilds this player's itself
+    OthersThan(i32),
 }
 
 struct Repairer {
@@ -58,8 +71,9 @@ impl Repairer {
     }
 
     async fn repair_beatmap(&self, beatmap_md5: &str) -> anyhow::Result<()> {
+        tokio::time::sleep(SUBMISSION_GRACE).await;
         for scope in Scope::ALL {
-            self.repair_bests_and_first_place(beatmap_md5, scope)
+            self.repair_bests_and_first_place(beatmap_md5, scope, StatsOf::Nobody)
                 .await?;
 
             // Whether the beatmap counts towards stats may have changed, so everyone's are rebuilt
@@ -72,31 +86,50 @@ impl Repairer {
     }
 
     async fn repair_player(&self, user_id: i32) -> anyhow::Result<()> {
+        tokio::time::sleep(SUBMISSION_GRACE).await;
         let mut beatmaps_left = MAX_BEATMAPS_PER_JOB;
-        let mut repaired_any = false;
-        let mut finished = true;
         for scope in Scope::ALL {
+            if !self
+                .repair_player_in(user_id, scope, &mut beatmaps_left)
+                .await?
+            {
+                return self.queue.publish(&RepairJob::Player { user_id }).await;
+            }
+        }
+        Ok(())
+    }
+
+    /// Repairs the player again while a submission of theirs may have raced the last repair.
+    /// Returns false if it stopped because no beatmaps were left to repair in this job.
+    async fn repair_player_in(
+        &self,
+        user_id: i32,
+        scope: Scope,
+        beatmaps_left: &mut usize,
+    ) -> anyhow::Result<bool> {
+        for _ in 0..MAX_CATCH_UP_PASSES {
+            let started = unix_time()?;
             let beatmaps = outdated_beatmaps::for_player(user_id, scope, self.ctx.clone()).await?;
             log::info!(user_id = user_id, mode = scope.mode, rx = scope.rx, beatmaps = beatmaps.len(); "Repairing player");
-            for beatmap_md5 in beatmaps.iter().take(beatmaps_left) {
-                repaired_any |= self
-                    .repair_bests_and_first_place(beatmap_md5, scope)
-                    .await?;
+            for beatmap_md5 in &beatmaps {
+                if *beatmaps_left == 0 {
+                    return Ok(false);
+                }
+                // One whose first place can't be stored stays on the list, and doesn't count
+                if self
+                    .repair_bests_and_first_place(beatmap_md5, scope, StatsOf::OthersThan(user_id))
+                    .await?
+                {
+                    *beatmaps_left -= 1;
+                }
             }
-            finished &= beatmaps.len() <= beatmaps_left;
-            beatmaps_left = beatmaps_left.saturating_sub(beatmaps.len());
-            self.repair_stats(user_id, scope).await?;
-        }
+            players::rebuild_stats(user_id, scope, self.ctx.clone(), &self.redis).await?;
 
-        if finished {
-            return Ok(());
+            if !self.waited_for_submissions(user_id, scope, started).await? {
+                return Ok(true);
+            }
         }
-        // Beatmaps that can't be repaired stay on the list, so without progress there is no end
-        anyhow::ensure!(
-            repaired_any,
-            "none of {MAX_BEATMAPS_PER_JOB} beatmaps could be repaired"
-        );
-        self.queue.publish(&RepairJob::Player { user_id }).await
+        anyhow::bail!("player {user_id} kept submitting scores in {scope:?} during their repair")
     }
 
     /// Repairs again while a submission may have raced the last repair. Returns whether anything
@@ -105,6 +138,7 @@ impl Repairer {
         &self,
         beatmap_md5: &str,
         scope: Scope,
+        stats_to_queue: StatsOf,
     ) -> anyhow::Result<bool> {
         for pass in 0..MAX_CATCH_UP_PASSES {
             let started = unix_time()?;
@@ -115,21 +149,30 @@ impl Repairer {
 
             // Before the write, because a retry after it would no longer find these players. This
             // job finishes before the queue gives out the next, so they are read after the write.
-            self.queue_stats(repair.affected_users(), scope).await?;
+            if let StatsOf::OthersThan(user_id) = stats_to_queue {
+                let others: Vec<i32> = repair
+                    .affected_users()
+                    .iter()
+                    .copied()
+                    .filter(|affected| *affected != user_id)
+                    .collect();
+                self.queue_stats(&others, scope).await?;
+            }
             repair.write(self.ctx.clone()).await?;
 
-            let latest =
-                outdated_beatmaps::latest_best_on_beatmap(beatmap_md5, scope, self.ctx.clone())
-                    .await?;
-            match latest {
-                Some(time) if time >= started - RACE_MARGIN_SECONDS => {
-                    wait_out_race_margin(time).await?
-                }
-                _ => return Ok(true),
+            let raced = outdated_beatmaps::newest_pass_on_beatmap(
+                beatmap_md5,
+                scope,
+                started - RACE_MARGIN_SECONDS,
+                self.ctx.clone(),
+            )
+            .await?;
+            match raced {
+                Some(time) => wait_out_race_margin(time).await?,
+                None => return Ok(true),
             }
         }
-        log::warn!(beatmap_md5 = beatmap_md5, mode = scope.mode, rx = scope.rx; "Scores kept arriving while the beatmap was repaired");
-        Ok(true)
+        anyhow::bail!("scores kept arriving on {beatmap_md5} in {scope:?} while it was repaired")
     }
 
     /// Rebuilds again while a submission may have raced the last rebuild.
@@ -137,18 +180,33 @@ impl Repairer {
         for _ in 0..MAX_CATCH_UP_PASSES {
             let started = unix_time()?;
             players::rebuild_stats(user_id, scope, self.ctx.clone(), &self.redis).await?;
-
-            let latest =
-                outdated_beatmaps::latest_best_of_player(user_id, scope, self.ctx.clone()).await?;
-            match latest {
-                Some(time) if time >= started - RACE_MARGIN_SECONDS => {
-                    wait_out_race_margin(time).await?
-                }
-                _ => return Ok(()),
+            if !self.waited_for_submissions(user_id, scope, started).await? {
+                return Ok(());
             }
         }
-        log::warn!(user_id = user_id, mode = scope.mode, rx = scope.rx; "Scores kept arriving while the player's stats were rebuilt");
-        Ok(())
+        anyhow::bail!("player {user_id} kept submitting scores in {scope:?} during their rebuild")
+    }
+
+    /// If a submission of the player may have raced what was read since `started`, waits until all
+    /// it writes is written, and returns true.
+    async fn waited_for_submissions(
+        &self,
+        user_id: i32,
+        scope: Scope,
+        started: i32,
+    ) -> anyhow::Result<bool> {
+        let newest = outdated_beatmaps::newest_pass_of_player(
+            user_id,
+            scope,
+            started - RACE_MARGIN_SECONDS,
+            self.ctx.clone(),
+        )
+        .await?;
+        let Some(time) = newest else {
+            return Ok(false);
+        };
+        wait_out_race_margin(time).await?;
+        Ok(true)
     }
 
     async fn queue_stats(&self, user_ids: &[i32], scope: Scope) -> anyhow::Result<()> {

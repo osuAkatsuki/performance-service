@@ -725,7 +725,7 @@ async fn recalculate_players(
             let (ctx, redis, run) = (ctx.clone(), redis.clone(), run.clone());
             async move {
                 let result = tokio::spawn(async move {
-                    players::recalculate_player(user_id, scope, ctx, &redis, &run).await
+                    players::recalculate_total_pp(user_id, scope, ctx, &redis, &run).await
                 })
                 .await;
                 (user_id, result)

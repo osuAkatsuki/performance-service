@@ -22,6 +22,9 @@ const QUEUE: &str = "repairs";
 const ERROR_QUEUE: &str = "repairs_error";
 /// How long to wait before each retry of a failed job
 const RETRY_DELAYS: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(60)];
+/// Three attempts and their delays have to fit in the 30 minutes RabbitMQ gives a delivery. A
+/// retry continues where the attempt before it stopped, because repaired beatmaps need nothing.
+const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(8 * 60);
 const PERSISTENT: u8 = 2;
 /// The queue's priorities are 0 and 1. A beatmap can queue thousands of player stats jobs, which
 /// shouldn't hold up the first places of a restricted player.
@@ -42,6 +45,9 @@ impl RepairQueue {
             .await?;
 
         let mut arguments = FieldTable::default();
+        // One job at a time, even with two processors: a player stats job counts on the job that
+        // queued it being finished
+        arguments.insert("x-single-active-consumer".into(), AMQPValue::Boolean(true));
         arguments.insert(
             "x-max-priority".into(),
             AMQPValue::ShortShortUInt(MAX_PRIORITY),
@@ -59,7 +65,6 @@ impl RepairQueue {
         channel
             .confirm_select(ConfirmSelectOptions::default())
             .await?;
-        // One at a time: jobs that share a beatmap or player never overlap
         channel.basic_qos(1, BasicQosOptions::default()).await?;
         Ok(Self { channel })
     }
@@ -93,11 +98,11 @@ impl RepairQueue {
 /// Runs repair jobs until the connection is lost. RabbitMQ gives an unfinished job out again.
 pub async fn serve(ctx: Arc<Context>) -> anyhow::Result<()> {
     let channel = ctx.amqp.get().await?.create_channel().await?;
-    let repairer = Repairer {
+    let repairer = Arc::new(Repairer {
         redis: SharedRedis::new(ctx.redis.clone()),
         queue: RepairQueue::declare(channel.clone()).await?,
         ctx,
-    };
+    });
 
     let mut deliveries = channel
         .basic_consume(
@@ -122,10 +127,10 @@ pub async fn serve(ctx: Arc<Context>) -> anyhow::Result<()> {
     Err(anyhow!("RabbitMQ stopped giving out repair jobs"))
 }
 
-async fn run(repairer: &Repairer, message: &[u8]) -> anyhow::Result<()> {
+async fn run(repairer: &Arc<Repairer>, message: &[u8]) -> anyhow::Result<()> {
     let job: RepairJob = serde_json::from_slice(message).context("not a repair job")?;
     for delay in RETRY_DELAYS {
-        match repairer.run(&job).await {
+        match attempt(repairer, &job).await {
             Ok(()) => return Ok(()),
             Err(e) => {
                 log::warn!(job:? = job, error = format!("{e:#}"); "Repair job failed; retrying");
@@ -133,5 +138,18 @@ async fn run(repairer: &Repairer, message: &[u8]) -> anyhow::Result<()> {
             }
         }
     }
-    repairer.run(&job).await
+    attempt(repairer, &job).await
+}
+
+/// Runs the job in a task of its own, so that a panic or a hang is a failure like any other.
+async fn attempt(repairer: &Arc<Repairer>, job: &RepairJob) -> anyhow::Result<()> {
+    let (repairer, job) = (repairer.clone(), job.clone());
+    let mut attempt = tokio::spawn(async move { repairer.run(&job).await });
+    match tokio::time::timeout(ATTEMPT_TIMEOUT, &mut attempt).await {
+        Ok(result) => result?,
+        Err(_) => {
+            attempt.abort();
+            Err(anyhow!("still running after {ATTEMPT_TIMEOUT:?}"))
+        }
+    }
 }

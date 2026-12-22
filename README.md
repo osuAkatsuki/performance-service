@@ -92,7 +92,7 @@ The `processor` component runs repairs one at a time from the durable RabbitMQ q
 
 | Message | Send it after | What it repairs |
 |---------|---------------|-----------------|
-| `{"type": "player", "user_id": 1001}` | restricting or unrestricting the player, wiping or rolling back their scores, `!overwrite` | The player's wrong bests, the first places they should lose or gain, and their stats |
+| `{"type": "player", "user_id": 1001}` | restricting or unrestricting the player, wiping or rolling back their scores, `!overwrite` | The player's wrong bests, first places held by a score that can't hold them any more, first places the player should gain, and their stats |
 | `{"type": "beatmap", "beatmap_md5": "..."}` | changing the beatmap's status, or updating or deleting it (with the md5 its scores have) | Its bests and first places, and the stats of everyone with a best on it |
 | `{"type": "player_stats", "user_id": 1001, "mode": 0, "rx": 1}` | nothing: the other two queue these | The player's stats in one mode |
 

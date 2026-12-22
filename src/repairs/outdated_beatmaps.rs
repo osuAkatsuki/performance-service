@@ -138,34 +138,88 @@ async fn first_places_without_their_best(
     Ok(beatmaps)
 }
 
-/// Beatmaps with leaderboards where the player's best beats the stored first place, or where
-/// there is none.
+/// A best of the player, and the first place stored for its beatmap. The holder's columns are NULL
+/// when there is none, or when its score is gone or no longer a best.
+#[derive(sqlx::FromRow)]
+struct BestAndHolder {
+    beatmap_md5: String,
+    ranked: i32,
+    id: i64,
+    pp: f32,
+    score: i32,
+    time: i32,
+    holder_id: Option<i64>,
+    holder_user_id: Option<i32>,
+    holder_pp: Option<f32>,
+    holder_score: Option<i32>,
+    holder_time: Option<i32>,
+    holder_is_public: bool,
+}
+
+impl BestAndHolder {
+    fn should_hold(&self, user_id: i32, metric: RankingMetric) -> bool {
+        if !rules::has_leaderboards(self.ranked) || self.holder_id == Some(self.id) {
+            return false;
+        }
+
+        let best = Play {
+            id: self.id,
+            user_id,
+            pp: self.pp,
+            score: self.score,
+            time: self.time,
+            user_is_public: true,
+            chosen: false,
+        };
+        let holder = self.holder();
+        let bests: Vec<&Play> = holder.iter().chain([&best]).collect();
+        rules::first_place(&bests, metric).is_some_and(|first| first.id == self.id)
+    }
+
+    fn holder(&self) -> Option<Play> {
+        Some(Play {
+            id: self.holder_id?,
+            user_id: self.holder_user_id?,
+            pp: self.holder_pp?,
+            score: self.holder_score?,
+            time: self.holder_time?,
+            user_is_public: self.holder_is_public,
+            chosen: false,
+        })
+    }
+}
+
+/// Beatmaps where the player's best beats the stored first place, or where there is none.
 async fn first_places_they_should_hold(
     user_id: i32,
     scope: Scope,
     ctx: Arc<Context>,
 ) -> anyhow::Result<Vec<String>> {
     let table = scope.scores_table();
-    let metric = match RankingMetric::for_rx(scope.rx) {
-        RankingMetric::Score => "score",
-        RankingMetric::Pp => "pp",
-    };
-    let beatmaps = sqlx::query_scalar(&format!(
-        "SELECT s.beatmap_md5 FROM {table} s
+    let bests: Vec<BestAndHolder> = sqlx::query_as(&format!(
+        "SELECT s.beatmap_md5, b.ranked, s.id, s.pp, s.score, s.time, h.id AS holder_id,
+            h.userid AS holder_user_id, h.pp AS holder_pp, h.score AS holder_score,
+            h.time AS holder_time, COALESCE(u.privileges & 1 != 0, FALSE) AS holder_is_public
+        FROM {table} s
         INNER JOIN beatmaps b USING(beatmap_md5)
         LEFT JOIN scores_first f
             ON f.beatmap_md5 = s.beatmap_md5 AND f.mode = s.play_mode AND f.rx = ?
-        LEFT JOIN {table} h ON h.id = f.scoreid
-        WHERE s.userid = ? AND s.play_mode = ? AND s.completed = 3 AND b.ranked IN (2, 3, 4, 5)
-            AND (h.id IS NULL OR s.{metric} > h.{metric}
-                OR (s.{metric} = h.{metric} AND s.time < h.time))"
+        LEFT JOIN {table} h ON h.id = f.scoreid AND h.completed = 3
+        LEFT JOIN users u ON u.id = h.userid
+        WHERE s.userid = ? AND s.play_mode = ? AND s.completed = 3"
     ))
     .bind(scope.rx)
     .bind(user_id)
     .bind(scope.mode)
     .fetch_all(ctx.database.get().await?.deref_mut())
     .await?;
-    Ok(beatmaps)
+
+    let metric = RankingMetric::for_rx(scope.rx);
+    Ok(bests
+        .into_iter()
+        .filter(|best| best.should_hold(user_id, metric))
+        .map(|best| best.beatmap_md5)
+        .collect())
 }
 
 pub async fn players_with_a_best(
@@ -185,35 +239,44 @@ pub async fn players_with_a_best(
     Ok(players)
 }
 
-/// When the newest best score on the beatmap was submitted, in Unix seconds.
-pub async fn latest_best_on_beatmap(
+/// Whether a pass on the beatmap was submitted after `since`, in Unix seconds, and when the newest
+/// one was. Every pass counts: score-service may have judged it against a best that is gone.
+pub async fn newest_pass_on_beatmap(
     beatmap_md5: &str,
     scope: Scope,
+    since: i32,
     ctx: Arc<Context>,
 ) -> anyhow::Result<Option<i32>> {
     let time = sqlx::query_scalar(&format!(
-        "SELECT MAX(time) FROM {} WHERE beatmap_md5 = ? AND play_mode = ? AND completed = 3",
+        "SELECT MAX(time) FROM {}
+        WHERE beatmap_md5 = ? AND play_mode = ? AND completed IN (2, 3)
+            AND time BETWEEN ? AND UNIX_TIMESTAMP()",
         scope.scores_table()
     ))
     .bind(beatmap_md5)
     .bind(scope.mode)
+    .bind(since)
     .fetch_one(ctx.database.get().await?.deref_mut())
     .await?;
     Ok(time)
 }
 
-/// When the player submitted their newest best score, in Unix seconds.
-pub async fn latest_best_of_player(
+/// The same for a pass of the player on any beatmap.
+pub async fn newest_pass_of_player(
     user_id: i32,
     scope: Scope,
+    since: i32,
     ctx: Arc<Context>,
 ) -> anyhow::Result<Option<i32>> {
     let time = sqlx::query_scalar(&format!(
-        "SELECT MAX(time) FROM {} WHERE userid = ? AND play_mode = ? AND completed = 3",
+        "SELECT MAX(time) FROM {}
+        WHERE userid = ? AND play_mode = ? AND completed IN (2, 3)
+            AND time BETWEEN ? AND UNIX_TIMESTAMP()",
         scope.scores_table()
     ))
     .bind(user_id)
     .bind(scope.mode)
+    .bind(since)
     .fetch_one(ctx.database.get().await?.deref_mut())
     .await?;
     Ok(time)
@@ -259,5 +322,58 @@ mod tests {
             beatmaps,
             BTreeSet::from(["wrong score", "no best", "two bests"].map(str::to_owned))
         );
+    }
+
+    fn best_and_holder(pp: f32, time: i32, holder: Option<(f32, i32, bool)>) -> BestAndHolder {
+        BestAndHolder {
+            beatmap_md5: "beatmap".to_owned(),
+            ranked: 2,
+            id: 1,
+            pp,
+            score: 1000,
+            time,
+            holder_id: holder.map(|_| 2),
+            holder_user_id: holder.map(|_| 20),
+            holder_pp: holder.map(|(pp, _, _)| pp),
+            holder_score: holder.map(|_| 1000),
+            holder_time: holder.map(|(_, time, _)| time),
+            holder_is_public: holder.is_some_and(|(_, _, is_public)| is_public),
+        }
+    }
+
+    #[test]
+    fn a_player_should_hold_the_first_places_their_best_beats() {
+        let should_hold = |best: BestAndHolder| best.should_hold(10, RankingMetric::for_rx(1));
+
+        assert!(should_hold(best_and_holder(100.0, 50, None)));
+        assert!(should_hold(best_and_holder(
+            100.0,
+            50,
+            Some((90.0, 40, true))
+        )));
+        assert!(should_hold(best_and_holder(
+            100.0,
+            50,
+            Some((100.0, 60, true))
+        )));
+        assert!(should_hold(best_and_holder(
+            100.0,
+            50,
+            Some((200.0, 40, false))
+        )));
+        assert!(!should_hold(best_and_holder(
+            100.0,
+            50,
+            Some((200.0, 40, true))
+        )));
+        assert!(!should_hold(best_and_holder(
+            100.0,
+            50,
+            Some((100.0, 40, true))
+        )));
+        assert!(!should_hold(BestAndHolder {
+            ranked: 0,
+            ..best_and_holder(100.0, 50, None)
+        }));
     }
 }

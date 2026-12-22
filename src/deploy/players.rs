@@ -1,11 +1,11 @@
-//! Recalculating a player's stats in one scope after their scores changed: total pp and average
-//! accuracy as score-service computes them, and their place on the Redis leaderboards.
+//! A player's stats in one scope after their scores changed, as score-service computes them, and
+//! their place on the Redis leaderboards.
 
 use std::ops::DerefMut;
 use std::sync::Arc;
 
 use redis::aio::MultiplexedConnection;
-use redis::{AsyncCommands, RedisResult};
+use redis::{AsyncCommands, RedisResult, SortedSetAddOptions};
 
 use super::rules::{self, GradeCounts, Hits};
 use super::shared_redis::SharedRedis;
@@ -52,7 +52,9 @@ impl RankedScore {
 const SCORE_COLUMNS: &str = "s.id, s.pp, s.completed, s.misses_count, s.300_count, s.100_count,
     s.50_count, s.gekis_count, s.katus_count";
 
-pub async fn recalculate_player(
+/// Recalculates a player's total pp and accuracy. Ranked score and grade counts already moved with
+/// each beatmap.
+pub async fn recalculate_total_pp(
     user_id: i32,
     scope: Scope,
     ctx: Arc<Context>,
@@ -162,9 +164,6 @@ pub async fn rebuild_stats(
     .bind(scope.stats_mode())
     .fetch_optional(ctx.database.get().await?.deref_mut())
     .await?;
-    let Some(old) = old else {
-        return Ok(());
-    };
 
     let table = scope.scores_table();
     let bests: Vec<RankedBest> = sqlx::query_as(&format!(
@@ -179,7 +178,7 @@ pub async fn rebuild_stats(
     .await?;
     let new = BestScoreStats::new(&bests, scope.mode);
 
-    if new != old {
+    if old != Some(new) {
         sqlx::query(
             "UPDATE user_stats SET pp = ?, avg_accuracy = ?, ranked_score = ?, xh_count = ?,
                 x_count = ?, sh_count = ?, s_count = ?, a_count = ?, b_count = ?, c_count = ?,
@@ -275,9 +274,11 @@ async fn top_plays(
 enum Listing {
     /// Public players who set a ranked score in the last 60 days are listed
     Listed { country: String },
-    /// Other public players keep the place they have, if any
-    Kept,
-    /// Restricted and deleted players are on none
+    /// Other public players move to where their pp puts them if they are listed, and otherwise
+    /// stay off
+    KeptIfListed { country: String },
+    /// Restricted players, and players without a ranked score, are on none. The country of a
+    /// deleted player is unknown.
     Removed { country: Option<String> },
 }
 
@@ -307,10 +308,12 @@ async fn update_leaderboards(
     let now = i64::from(super::unix_time()?);
     let active = last_score_time.is_some_and(|time| now - i64::from(time) < 60 * 24 * 60 * 60);
 
-    let listing = match user {
-        Some((country, privileges)) if privileges & 1 != 0 && active => Listing::Listed { country },
-        Some((_, privileges)) if privileges & 1 != 0 => Listing::Kept,
-        user => Listing::Removed {
+    let listing = match (user, last_score_time) {
+        (Some((country, privileges)), Some(_)) if privileges & 1 != 0 => match active {
+            true => Listing::Listed { country },
+            false => Listing::KeptIfListed { country },
+        },
+        (user, _) => Listing::Removed {
             country: user.map(|(country, _)| country),
         },
     };
@@ -344,7 +347,17 @@ async fn write_leaderboards(
                     .await?;
             }
         }
-        Listing::Kept => {}
+        Listing::KeptIfListed { country } => {
+            let if_listed = SortedSetAddOptions::update_only(None);
+            let _: () = redis
+                .zadd_options(&board, user_id.to_string(), total_pp, &if_listed)
+                .await?;
+            if let Some(country_board) = country_board(&country) {
+                let _: () = redis
+                    .zadd_options(country_board, user_id.to_string(), total_pp, &if_listed)
+                    .await?;
+            }
+        }
         Listing::Removed { country } => {
             let _: () = redis.zrem(&board, user_id.to_string()).await?;
             if let Some(country_board) = country.as_deref().and_then(country_board) {
