@@ -11,7 +11,9 @@ For each scope (a mode with vanilla, relax or autopilot), it:
    valuable selected score first. Per beatmap, in one transaction:
    - the selected scores get new pp (filters such as `DEPLOY_PP_ZERO` decide which);
    - each player's best score (`completed = 3`) is chosen again from all of the beatmap's passed
-     scores: the most pp, then the highest score, then the earliest, as score-service does;
+     scores: the most pp, then the highest score, then the earliest, as score-service does. A score
+     the player chose with bancho's `!overwrite` (`chosen_bests`) takes their earlier ones out of
+     the running;
    - where a best moves to another score on a ranked beatmap, the player's ranked score and grade
      counts change by the same amounts a submission would make, and where a player's first best
      appears (a pass whose pp failed to calculate at submission), its score and grade are added;

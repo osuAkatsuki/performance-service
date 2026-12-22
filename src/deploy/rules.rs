@@ -8,6 +8,7 @@
 //! `src/usecases/stats.rs`. A change to one of them there needs the same change here.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 
 /// The facts of a passed score that the rules read.
 #[derive(Clone, Debug, PartialEq)]
@@ -18,6 +19,8 @@ pub struct Play {
     pub score: i32,
     pub time: i32,
     pub user_is_public: bool,
+    /// Whether the player made it their best with bancho's !overwrite
+    pub chosen: bool,
 }
 
 /// A player's best score on a beatmap: the most pp, then the highest score, then the earliest.
@@ -29,13 +32,27 @@ pub fn better_best(a: &Play, b: &Play) -> Ordering {
         .then(a.id.cmp(&b.id))
 }
 
-/// The id of each player's best score among a beatmap's passed scores in one mode.
+/// The id of each player's best score among a beatmap's passed scores in one mode. A play the
+/// player chose with !overwrite takes their earlier ones out of the running, whatever their pp.
 pub fn bests(plays: &[Play]) -> Vec<(i32, i64)> {
-    let mut sorted: Vec<&Play> = plays.iter().collect();
-    sorted.sort_by(|a, b| a.user_id.cmp(&b.user_id).then(better_best(a, b)));
+    let mut latest_choices: HashMap<i32, i64> = HashMap::new();
+    for play in plays.iter().filter(|play| play.chosen) {
+        let latest = latest_choices.entry(play.user_id).or_insert(play.id);
+        *latest = play.id.max(*latest);
+    }
+
+    let mut candidates: Vec<&Play> = plays
+        .iter()
+        .filter(|play| {
+            latest_choices
+                .get(&play.user_id)
+                .is_none_or(|choice| play.id >= *choice)
+        })
+        .collect();
+    candidates.sort_by(|a, b| a.user_id.cmp(&b.user_id).then(better_best(a, b)));
 
     let mut bests = Vec::new();
-    for play in sorted {
+    for play in candidates {
         if bests.last().map(|(user_id, _)| *user_id) != Some(play.user_id) {
             bests.push((play.user_id, play.id));
         }
@@ -287,6 +304,14 @@ mod tests {
             score,
             time,
             user_is_public: true,
+            chosen: false,
+        }
+    }
+
+    fn chosen(play: Play) -> Play {
+        Play {
+            chosen: true,
+            ..play
         }
     }
 
@@ -302,6 +327,32 @@ mod tests {
         ];
 
         assert_eq!(bests(&plays), vec![(7, 2), (8, 4), (9, 5)]);
+    }
+
+    #[test]
+    fn a_chosen_play_stays_the_best_until_a_later_play_is_worth_more() {
+        let earlier = play(1, 7, 300.0, 900, 0);
+        let choice = chosen(play(2, 7, 100.0, 500, 0));
+        let later_and_worse = play(3, 7, 80.0, 400, 0);
+        let later_and_better = play(4, 7, 120.0, 600, 0);
+        let other_player = play(5, 8, 50.0, 300, 0);
+
+        let mut plays = vec![earlier, choice, later_and_worse, other_player];
+        assert_eq!(bests(&plays), vec![(7, 2), (8, 5)]);
+
+        plays.push(later_and_better);
+        assert_eq!(bests(&plays), vec![(7, 4), (8, 5)]);
+    }
+
+    #[test]
+    fn the_latest_of_a_players_choices_counts() {
+        let plays = [
+            play(1, 7, 300.0, 900, 0),
+            chosen(play(3, 7, 50.0, 300, 0)),
+            chosen(play(2, 7, 100.0, 500, 0)),
+        ];
+
+        assert_eq!(bests(&plays), vec![(7, 3)]);
     }
 
     #[test]
