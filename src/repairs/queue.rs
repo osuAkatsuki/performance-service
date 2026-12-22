@@ -35,7 +35,7 @@ pub struct RepairQueue {
 }
 
 impl RepairQueue {
-    async fn declare(channel: Channel) -> anyhow::Result<Self> {
+    pub async fn declare(channel: Channel) -> anyhow::Result<Self> {
         let durable = QueueDeclareOptions {
             durable: true,
             ..Default::default()

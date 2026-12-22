@@ -7,6 +7,7 @@
 
 mod outdated_beatmaps;
 mod queue;
+mod restrictions;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,6 +20,7 @@ use crate::deploy::{Scope, MAX_CATCH_UP_PASSES, RACE_MARGIN_SECONDS};
 use queue::RepairQueue;
 
 pub use queue::serve;
+pub use restrictions::watch as watch_restrictions;
 
 /// A submission that read the player or the beatmap before it changed may not have stored its score
 /// yet when the job starts. This gives it time to, so that the job sees it.
@@ -33,7 +35,7 @@ pub enum RepairJob {
     /// The beatmap changed: its status, its version, or that it exists
     Beatmap { beatmap_md5: String },
     /// The player or their scores changed: a restriction or its end, a wipe, a rollback, or a
-    /// score they chose as their best
+    /// score they chose as their best. The processor queues those of restrictions itself.
     Player { user_id: i32 },
     /// The player's best score on some beatmap changed. Beatmap and player jobs queue these.
     PlayerStats { user_id: i32, mode: i32, rx: i32 },
