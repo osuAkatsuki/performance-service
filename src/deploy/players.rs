@@ -94,6 +94,9 @@ pub async fn recalculate_total_pp(
     if run.dry_run {
         return Ok(());
     }
+    if scope.is_mania() {
+        rebuild_mania_key_stats(user_id, ctx.clone()).await?;
+    }
     update_leaderboards(user_id, scope, total_pp, ctx, redis).await
 }
 
@@ -203,7 +206,95 @@ pub async fn rebuild_stats(
         log::info!(user_id = user_id, mode = scope.mode, rx = scope.rx, old:? = old, new:? = new; "Rebuilt player stats");
     }
 
+    if scope.is_mania() {
+        rebuild_mania_key_stats(user_id, ctx.clone()).await?;
+    }
     update_leaderboards(user_id, scope, new.pp, ctx, redis).await
+}
+
+/// The key counts of mania that have a leaderboard of their own.
+const RANKED_KEY_COUNTS: [u8; 2] = [4, 7];
+
+/// A player's best score on a ranked mania beatmap that has a key count.
+#[derive(sqlx::FromRow)]
+struct ManiaBest {
+    #[sqlx(flatten)]
+    score: RankedScore,
+    key_count: u8,
+    time: i32,
+}
+
+/// What a player's best scores on ranked mania beatmaps with one key count are worth.
+#[derive(Debug, PartialEq)]
+struct ManiaKeyStats {
+    pp: u32,
+    accuracy: f64,
+    last_best_time: i32,
+}
+
+impl ManiaKeyStats {
+    /// From the player's bests on ranked mania beatmaps, the most pp first. None if they have none
+    /// with this many keys.
+    fn new(bests: &[ManiaBest], key_count: u8) -> Option<Self> {
+        let bests: Vec<&ManiaBest> = bests
+            .iter()
+            .filter(|best| best.key_count == key_count)
+            .collect();
+        let last_best_time = bests.iter().map(|best| best.time).max()?;
+        let top_plays: Vec<(f64, f64)> = bests
+            .iter()
+            .take(100)
+            .map(|best| (f64::from(best.score.pp), best.score.accuracy(3)))
+            .collect();
+        let ranked_scores = (bests.len() as i64).min(rules::BONUS_PP_RANKED_SCORES_LIMIT);
+        let (pp, accuracy) = rules::total_pp_and_accuracy(&top_plays, ranked_scores);
+        Some(Self {
+            pp,
+            accuracy,
+            last_best_time,
+        })
+    }
+}
+
+/// Rebuilds a player's 4K and 7K pp and accuracy from their best scores. Beatmaps of other modes
+/// have no key count, so they count towards neither.
+async fn rebuild_mania_key_stats(user_id: i32, ctx: Arc<Context>) -> anyhow::Result<()> {
+    let bests: Vec<ManiaBest> = sqlx::query_as(&format!(
+        "SELECT {SCORE_COLUMNS}, b.key_count, s.time FROM scores s
+        INNER JOIN beatmaps b USING(beatmap_md5)
+        WHERE s.userid = ? AND s.play_mode = 3 AND s.completed = 3 AND b.ranked IN (2, 3)
+            AND b.key_count IS NOT NULL
+        ORDER BY s.pp DESC"
+    ))
+    .bind(user_id)
+    .fetch_all(ctx.database.get().await?.deref_mut())
+    .await?;
+
+    for key_count in RANKED_KEY_COUNTS {
+        let Some(stats) = ManiaKeyStats::new(&bests, key_count) else {
+            sqlx::query("DELETE FROM user_mania_key_stats WHERE user_id = ? AND key_count = ?")
+                .bind(user_id)
+                .bind(key_count)
+                .execute(ctx.database.get().await?.deref_mut())
+                .await?;
+            continue;
+        };
+        // score-service knows better when the player last gained pp, if it has saved that
+        sqlx::query(
+            "INSERT INTO user_mania_key_stats
+                (user_id, key_count, pp, avg_accuracy, latest_pp_awarded)
+            VALUES (?, ?, ?, ?, ?) AS new
+            ON DUPLICATE KEY UPDATE pp = new.pp, avg_accuracy = new.avg_accuracy",
+        )
+        .bind(user_id)
+        .bind(key_count)
+        .bind(stats.pp)
+        .bind(stats.accuracy)
+        .bind(stats.last_best_time)
+        .execute(ctx.database.get().await?.deref_mut())
+        .await?;
+    }
+    Ok(())
 }
 
 /// The player's top 100 best scores on ranked beatmaps by pp, and how many they have up to the
@@ -367,4 +458,46 @@ async fn write_leaderboards(
     }
 
     redis.publish("peppy:update_cached_stats", user_id).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn best(key_count: u8, pp: f32, count_300: i32, count_miss: i32, time: i32) -> ManiaBest {
+        ManiaBest {
+            score: RankedScore {
+                id: 1,
+                pp,
+                completed: 3,
+                count_miss,
+                count_300,
+                count_100: 0,
+                count_50: 0,
+                count_geki: 0,
+                count_katu: 0,
+            },
+            key_count,
+            time,
+        }
+    }
+
+    #[test]
+    fn every_key_count_has_its_own_stats() {
+        let bests = [
+            best(7, 300.0, 100, 0, 10),
+            best(4, 200.0, 100, 0, 30),
+            best(4, 100.0, 50, 50, 20),
+        ];
+
+        let bonus = |scores| 416.6667 * (1.0 - 0.995f64.powi(scores));
+        let four = ManiaKeyStats::new(&bests, 4).unwrap();
+        assert_eq!(four.pp, (200.0 + 95.0 + bonus(2)).round() as u32);
+        assert!((four.accuracy - (100.0 + 50.0 * 0.95) / 1.95).abs() < 1e-3);
+        assert_eq!(four.last_best_time, 30);
+
+        let seven = ManiaKeyStats::new(&bests, 7).unwrap();
+        assert_eq!(seven.pp, (300.0 + bonus(1)).round() as u32);
+        assert_eq!(ManiaKeyStats::new(&bests[..1], 4), None);
+    }
 }
