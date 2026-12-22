@@ -8,6 +8,7 @@ use crate::{config::Config, models::pool::DbPool};
 pub struct Context {
     pub config: Config,
     pub database: Pool<DbPool>,
+    pub amqp: deadpool_lapin::Pool,
     pub amqp_channel: Channel,
     pub redis: Client,
 }

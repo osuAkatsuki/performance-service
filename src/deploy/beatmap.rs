@@ -13,6 +13,9 @@ use super::{ChangeLog, DeployFilters, RecalculationRun, Scope};
 use crate::context::Context;
 use crate::usecases::vanilla_performance as vanilla;
 
+/// `beatmaps.ranked` of a pending beatmap, which stands in for one that no longer exists
+const NO_LEADERBOARD_STATUS: i32 = 0;
+
 #[derive(Clone, sqlx::FromRow)]
 pub struct BeatmapScore {
     pub id: i64,
@@ -141,16 +144,15 @@ pub struct FirstPlaceChange {
     pub new: Option<FirstPlace>,
 }
 
-pub async fn recalculate_beatmap(
+/// The passed scores of a beatmap in a scope. `selection` is the SQL condition for new pp.
+async fn fetch_scores(
     beatmap_md5: &str,
     scope: Scope,
-    filters: &DeployFilters,
+    selection: &str,
     ctx: Arc<Context>,
-    run: &RecalculationRun,
-) -> anyhow::Result<BeatmapOutcome> {
+) -> anyhow::Result<Vec<BeatmapScore>> {
     let table = scope.scores_table();
-    let selection = filters.selection(Some("s"));
-    let scores: Vec<BeatmapScore> = sqlx::query_as(&format!(
+    let scores = sqlx::query_as(&format!(
         "SELECT s.id, s.userid, b.beatmap_id, b.ranked, s.mods, s.max_combo, s.pp, s.accuracy,
             s.completed, s.time, s.misses_count, s.300_count, s.100_count, s.50_count,
             s.gekis_count, s.katus_count, s.score, COALESCE(u.privileges, 0) AS privileges,
@@ -167,17 +169,104 @@ pub async fn recalculate_beatmap(
     .bind(scope.mode)
     .fetch_all(ctx.database.get().await?.deref_mut())
     .await?;
+    Ok(scores)
+}
+
+/// The beatmap's status, or None when the beatmaps table has no row for it.
+async fn fetch_ranked_status(beatmap_md5: &str, ctx: Arc<Context>) -> anyhow::Result<Option<i32>> {
+    let ranked = sqlx::query_scalar("SELECT ranked FROM beatmaps WHERE beatmap_md5 = ?")
+        .bind(beatmap_md5)
+        .fetch_optional(ctx.database.get().await?.deref_mut())
+        .await?;
+    Ok(ranked)
+}
+
+/// What a beatmap's bests and first place need to be right, by the pp its scores have.
+pub struct BeatmapRepair {
+    scope: Scope,
+    beatmap_md5: String,
+    plan: Plan,
+    first_place_change: Option<FirstPlaceChange>,
+}
+
+impl BeatmapRepair {
+    /// Reads a beatmap as it is now. Unlike a recalculation, a beatmap without leaderboards, or
+    /// that no longer exists, loses its first place.
+    pub async fn plan(beatmap_md5: &str, scope: Scope, ctx: Arc<Context>) -> anyhow::Result<Self> {
+        let ranked = fetch_ranked_status(beatmap_md5, ctx.clone())
+            .await?
+            .unwrap_or(NO_LEADERBOARD_STATUS);
+        let scores = fetch_scores(beatmap_md5, scope, "FALSE", ctx.clone()).await?;
+        let plan = plan(scope, ranked, &scores, &HashMap::new());
+
+        let holder = match plan.first_place {
+            FirstPlaceRule::NoLeaderboard => None,
+            FirstPlaceRule::Holder(holder) => holder,
+        };
+        let first_place_change =
+            storable_first_place_change(beatmap_md5, scope, holder, ctx).await?;
+
+        Ok(Self {
+            scope,
+            beatmap_md5: beatmap_md5.to_owned(),
+            plan,
+            first_place_change: first_place_change.ok().flatten(),
+        })
+    }
+
+    pub fn is_needed(&self) -> bool {
+        !self.plan.status_changes.is_empty() || self.first_place_change.is_some()
+    }
+
+    /// Players whose best moves, so whose stats need rebuilding.
+    pub fn affected_users(&self) -> &[i32] {
+        &self.plan.affected_users
+    }
+
+    pub async fn write(&self, ctx: Arc<Context>) -> anyhow::Result<()> {
+        write_changes(
+            self.scope,
+            &self.beatmap_md5,
+            &self.plan,
+            self.first_place_change.as_ref(),
+            None,
+            ctx,
+        )
+        .await?;
+
+        let holder = self.first_place_change.as_ref().map(|change| {
+            (
+                change.old.map(|old| old.score_id),
+                change.new.map(|new| new.score_id),
+            )
+        });
+        log::info!(
+            beatmap_md5 = self.beatmap_md5.as_str(),
+            mode = self.scope.mode,
+            rx = self.scope.rx,
+            changed_statuses = self.plan.status_changes.len(),
+            first_place_change:? = holder;
+            "Repaired beatmap",
+        );
+        Ok(())
+    }
+}
+
+pub(super) async fn recalculate_beatmap(
+    beatmap_md5: &str,
+    scope: Scope,
+    filters: &DeployFilters,
+    ctx: Arc<Context>,
+    run: &RecalculationRun,
+) -> anyhow::Result<BeatmapOutcome> {
+    let selection = filters.selection(Some("s"));
+    let scores = fetch_scores(beatmap_md5, scope, &selection, ctx.clone()).await?;
 
     // A leaderboard with no passed scores left is visited only to remove its first place
     let ranked = match scores.first() {
         Some(first) => first.ranked,
         None => {
-            let ranked: Option<i32> =
-                sqlx::query_scalar("SELECT ranked FROM beatmaps WHERE beatmap_md5 = ?")
-                    .bind(beatmap_md5)
-                    .fetch_optional(ctx.database.get().await?.deref_mut())
-                    .await?;
-            let Some(ranked) = ranked else {
+            let Some(ranked) = fetch_ranked_status(beatmap_md5, ctx.clone()).await? else {
                 log::warn!(beatmap_md5 = beatmap_md5, mode = scope.mode, rx = scope.rx; "Beatmap left as it is: the beatmaps table has no row for it");
                 return Ok(BeatmapOutcome {
                     unknown_beatmap: true,
@@ -226,24 +315,11 @@ pub async fn recalculate_beatmap(
     let first_place_change = match plan.first_place {
         FirstPlaceRule::NoLeaderboard => None,
         FirstPlaceRule::Holder(holder) => {
-            first_place_change(beatmap_md5, scope, holder, ctx.clone()).await?
+            let change =
+                storable_first_place_change(beatmap_md5, scope, holder, ctx.clone()).await?;
+            outcome.first_place_conflict = change.is_err();
+            change.ok().flatten()
         }
-    };
-    let first_place_change = match first_place_change {
-        Some(FirstPlaceChange {
-            new: Some(holder), ..
-        }) if score_holds_another_first_place(holder.score_id, ctx.clone()).await? => {
-            outcome.first_place_conflict = true;
-            log::warn!(
-                beatmap_md5 = beatmap_md5,
-                mode = scope.mode,
-                rx = scope.rx,
-                score_id = holder.score_id;
-                "First place left as it is: its score id is another first place's",
-            );
-            None
-        }
-        change => change,
     };
     outcome.changed_first_place = first_place_change.is_some();
 
@@ -437,6 +513,33 @@ async fn first_place_change(
         return Ok(None);
     }
     Ok(Some(FirstPlaceChange { old, new: holder }))
+}
+
+/// The new holder's score id is already another variant's first place.
+struct FirstPlaceConflict;
+
+/// The beatmap's first place change, unless `scores_first` can't hold it.
+async fn storable_first_place_change(
+    beatmap_md5: &str,
+    scope: Scope,
+    holder: Option<FirstPlace>,
+    ctx: Arc<Context>,
+) -> anyhow::Result<Result<Option<FirstPlaceChange>, FirstPlaceConflict>> {
+    let change = first_place_change(beatmap_md5, scope, holder, ctx.clone()).await?;
+    let new_holder = change.as_ref().and_then(|change| change.new);
+    if let Some(holder) = new_holder {
+        if score_holds_another_first_place(holder.score_id, ctx).await? {
+            log::warn!(
+                beatmap_md5 = beatmap_md5,
+                mode = scope.mode,
+                rx = scope.rx,
+                score_id = holder.score_id;
+                "First place left as it is: its score id is another first place's",
+            );
+            return Ok(Err(FirstPlaceConflict));
+        }
+    }
+    Ok(Ok(change))
 }
 
 /// Whether some first place, of any beatmap or variant, already has this score id.

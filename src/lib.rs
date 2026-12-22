@@ -6,5 +6,6 @@ pub mod individual_recalc;
 pub mod mass_recalc;
 pub mod models;
 pub mod processor;
+pub mod repairs;
 pub mod repositories;
 pub mod usecases;

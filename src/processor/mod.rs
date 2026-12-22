@@ -16,7 +16,7 @@ use crate::{
         score::{ReworkScore, RippleScore},
         stats::ReworkStats,
     },
-    usecases,
+    repairs, usecases,
 };
 
 use aim_accuracy_fix::Beatmap as AimAccuracyFixBeatmap;
@@ -589,12 +589,22 @@ async fn rmq_listen(context: Arc<Context>) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub async fn serve(context: Context) -> anyhow::Result<()> {
+async fn recalculate_reworks(context: Arc<Context>) -> anyhow::Result<()> {
     let mut retry_interval = tokio::time::interval(Duration::from_secs(5));
-    let context_arc = Arc::new(context);
 
     loop {
         retry_interval.tick().await;
-        rmq_listen(context_arc.clone()).await?;
+        rmq_listen(context.clone()).await?;
+    }
+}
+
+pub async fn serve(context: Context) -> anyhow::Result<()> {
+    let context = Arc::new(context);
+    // Tasks of their own, because calculating a rework blocks the task it runs in
+    let mut reworks = tokio::spawn(recalculate_reworks(context.clone()));
+    let mut repairs = tokio::spawn(repairs::serve(context));
+    tokio::select! {
+        result = &mut reworks => result?,
+        result = &mut repairs => result?,
     }
 }
