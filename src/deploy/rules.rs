@@ -268,10 +268,11 @@ impl Grade {
 pub const BONUS_PP_RANKED_SCORES_LIMIT: i64 = 3500;
 
 /// A player's total pp and average accuracy from their top plays, sorted by pp, and their number
-/// of ranked best scores, as score-service computes them.
+/// of ranked best scores, as score-service computes them. Both are 0 without any, which is what
+/// score-service leaves until a player's first ranked best.
 pub fn total_pp_and_accuracy(top_plays: &[(f64, f64)], ranked_scores: i64) -> (u32, f64) {
     if top_plays.is_empty() {
-        return (0, 100.0);
+        return (0, 0.0);
     }
 
     let mut weighted_pp = 0.0;
@@ -447,6 +448,6 @@ mod tests {
         assert_eq!(pp, (300.0 + 190.0 + bonus).round() as u32);
         assert!((accuracy - (100.0 + 85.5) / 1.95).abs() < 1e-9);
 
-        assert_eq!(total_pp_and_accuracy(&[], 0), (0, 100.0));
+        assert_eq!(total_pp_and_accuracy(&[], 0), (0, 0.0));
     }
 }

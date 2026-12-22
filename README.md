@@ -88,11 +88,13 @@ APP_COMPONENT=deploy cargo run --release
 
 What is derived from scores goes out of date when something other than a submission changes the scores, their player or their beatmap. A repair makes it right again: each player's best score on a beatmap, the beatmap's first place, and the player's pp, accuracy, ranked score, grade counts and place on the leaderboards. It doesn't calculate pp.
 
-The `processor` component runs repairs one at a time from the durable RabbitMQ queue `repairs`. To request one, publish a persistent JSON message with priority 1 to the default exchange, with the routing key `repairs`:
+The `processor` component runs repairs one at a time from the durable RabbitMQ queue `repairs`. It queues one itself for every player whose restriction starts or ends: every 10 seconds, it compares who is public in `users.privileges` with the last check, which it keeps in Redis. Whatever restricts a player only has to change their privileges.
+
+To request a repair for anything else, publish a persistent JSON message with priority 1 to the default exchange, with the routing key `repairs`:
 
 | Message | Send it after | What it repairs |
 |---------|---------------|-----------------|
-| `{"type": "player", "user_id": 1001}` | restricting or unrestricting the player, wiping or rolling back their scores, `!overwrite` | The player's wrong bests, first places held by a score that can't hold them any more, first places the player should gain, and their stats |
+| `{"type": "player", "user_id": 1001}` | wiping or rolling back the player's scores, `!overwrite` | The player's wrong bests, first places held by a score that can't hold them any more, first places the player should gain, and their stats |
 | `{"type": "beatmap", "beatmap_md5": "..."}` | changing the beatmap's status, or updating or deleting it (with the md5 its scores have) | Its bests and first places, and the stats of everyone with a best on it |
 | `{"type": "player_stats", "user_id": 1001, "mode": 0, "rx": 1}` | nothing: the other two queue these | The player's stats in one mode |
 

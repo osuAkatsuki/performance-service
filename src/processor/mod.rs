@@ -410,7 +410,8 @@ async fn handle_queue_request(
         return Ok(());
     }
 
-    let Some(rework) = usecases::reworks::fetch_one(request.rework_id, context.clone()).await? else {
+    let Some(rework) = usecases::reworks::fetch_one(request.rework_id, context.clone()).await?
+    else {
         anyhow::bail!("failed to find rework");
     };
     let scores_table = match rework.rx {
@@ -602,9 +603,11 @@ pub async fn serve(context: Context) -> anyhow::Result<()> {
     let context = Arc::new(context);
     // Tasks of their own, because calculating a rework blocks the task it runs in
     let mut reworks = tokio::spawn(recalculate_reworks(context.clone()));
-    let mut repairs = tokio::spawn(repairs::serve(context));
+    let mut repairs = tokio::spawn(repairs::serve(context.clone()));
+    let mut restrictions = tokio::spawn(repairs::watch_restrictions(context));
     tokio::select! {
         result = &mut reworks => result?,
         result = &mut repairs => result?,
+        result = &mut restrictions => Ok(result?),
     }
 }
