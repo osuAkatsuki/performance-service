@@ -268,8 +268,8 @@ impl Grade {
 pub const BONUS_PP_RANKED_SCORES_LIMIT: i64 = 3500;
 
 /// A player's total pp and average accuracy from their top plays, sorted by pp, and their number
-/// of ranked best scores, as score-service computes them. Both are 0 without any, as they are in
-/// a mode the player never played.
+/// of ranked best scores, as score-service computes them. Both are 0 without any, which is what
+/// score-service leaves until a player's first ranked best.
 pub fn total_pp_and_accuracy(top_plays: &[(f64, f64)], ranked_scores: i64) -> (u32, f64) {
     if top_plays.is_empty() {
         return (0, 0.0);

@@ -18,8 +18,10 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(10);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
 /// How many repairs one check queues, so that it finishes in time. The next ones queue the rest.
 const MAX_REPAIRS_PER_CHECK: usize = 1000;
-/// The `PlayerSet` of who was public when their last repair was queued
+/// The `PlayerSet` of who was public at the last check
 const PUBLIC_PLAYERS_KEY: &str = "performance-service:repairs:public_players";
+/// The `PlayerSet` of whose repairs the last check may not have queued
+const UNQUEUED_PLAYERS_KEY: &str = "performance-service:repairs:unqueued_players";
 
 /// Checks until the process stops. What a failed check missed, the next one finds.
 pub async fn watch(ctx: Arc<Context>) {
@@ -38,28 +40,42 @@ pub async fn watch(ctx: Arc<Context>) {
 
 async fn check(ctx: &Context) -> anyhow::Result<()> {
     let mut redis = ctx.redis.get_multiplexed_async_connection().await?;
-    let before: Option<Vec<u8>> = redis.get(PUBLIC_PLAYERS_KEY).await?;
+    let (seen, unqueued): (Option<Vec<u8>>, Option<Vec<u8>>) = redis
+        .mget(&[PUBLIC_PLAYERS_KEY, UNQUEUED_PLAYERS_KEY])
+        .await?;
 
     let public_players: Vec<i32> = sqlx::query_scalar("SELECT id FROM users WHERE privileges & 1")
         .fetch_all(ctx.database.get().await?.deref_mut())
         .await?;
     let now = PlayerSet::new(&public_players);
 
-    let Some(mut seen) = before.map(PlayerSet) else {
+    let Some(mut seen) = seen.map(PlayerSet) else {
         log::info!("No earlier check to compare with; watching for restrictions from now on");
         return Ok(redis.set(PUBLIC_PLAYERS_KEY, now.0).await?);
     };
 
-    let mut changed = seen.difference(&now);
-    if changed.is_empty() {
+    let mut to_queue = PlayerSet(unqueued.unwrap_or_default()).players();
+    if to_queue.is_empty() {
+        to_queue = seen.difference(&now);
+        to_queue.truncate(MAX_REPAIRS_PER_CHECK);
+        for &user_id in &to_queue {
+            seen.toggle(user_id);
+        }
+    }
+    if to_queue.is_empty() {
         return Ok(());
     }
-    changed.truncate(MAX_REPAIRS_PER_CHECK);
-    queue_repairs(ctx, &changed).await?;
-    for user_id in changed {
-        seen.toggle(user_id);
-    }
-    Ok(redis.set(PUBLIC_PLAYERS_KEY, seen.0).await?)
+
+    // Saved before they are queued. The other way around, a repair whose save failed would be
+    // queued again by every check, and the next change of that player would look like none.
+    let _: () = redis
+        .mset(&[
+            (PUBLIC_PLAYERS_KEY, seen.0),
+            (UNQUEUED_PLAYERS_KEY, PlayerSet::new(&to_queue).0),
+        ])
+        .await?;
+    queue_repairs(ctx, &to_queue).await?;
+    Ok(redis.del(UNQUEUED_PLAYERS_KEY).await?)
 }
 
 async fn queue_repairs(ctx: &Context, user_ids: &[i32]) -> anyhow::Result<()> {
@@ -94,6 +110,10 @@ impl PlayerSet {
         self.0[byte] ^= 1 << (user_id % 8);
     }
 
+    fn players(&self) -> Vec<i32> {
+        self.difference(&Self(Vec::new()))
+    }
+
     /// The players that are in only one of the two sets.
     fn difference(&self, other: &Self) -> Vec<i32> {
         let byte = |set: &Self, i: usize| set.0.get(i).copied().unwrap_or(0);
@@ -115,6 +135,7 @@ mod tests {
     #[test]
     fn finds_the_players_that_became_restricted_or_public() {
         let mut seen = PlayerSet::new(&[999, 1001, 1008]);
+        assert_eq!(seen.players(), [999, 1001, 1008]);
         assert!(seen
             .difference(&PlayerSet::new(&[1008, 999, 1001]))
             .is_empty());
