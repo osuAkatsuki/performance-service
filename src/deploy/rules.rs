@@ -292,6 +292,35 @@ pub fn total_pp_and_accuracy(top_plays: &[(f64, f64)], ranked_scores: i64) -> (u
     )
 }
 
+/// How many of a player's bests on ranked beatmaps have each grade.
+#[derive(Clone, Copy, Debug, Default, PartialEq, sqlx::FromRow)]
+pub struct GradeCounts {
+    pub xh_count: u32,
+    pub x_count: u32,
+    pub sh_count: u32,
+    pub s_count: u32,
+    pub a_count: u32,
+    pub b_count: u32,
+    pub c_count: u32,
+    pub d_count: u32,
+}
+
+impl GradeCounts {
+    pub fn add(&mut self, grade: Grade) {
+        let count = match grade {
+            Grade::XH => &mut self.xh_count,
+            Grade::X => &mut self.x_count,
+            Grade::SH => &mut self.sh_count,
+            Grade::S => &mut self.s_count,
+            Grade::A => &mut self.a_count,
+            Grade::B => &mut self.b_count,
+            Grade::C => &mut self.c_count,
+            Grade::D => &mut self.d_count,
+        };
+        *count += 1;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

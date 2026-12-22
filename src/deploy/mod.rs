@@ -2,11 +2,11 @@
 //! score and the beatmap's first place. Then it recalculates the stats of every player whose
 //! scores changed. It runs while players keep submitting scores.
 
-mod beatmap;
+pub(crate) mod beatmap;
 mod osu_files;
-mod players;
-mod rules;
-mod shared_redis;
+pub(crate) mod players;
+pub(crate) mod rules;
+pub(crate) mod shared_redis;
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
@@ -28,12 +28,12 @@ use shared_redis::SharedRedis;
 const MAX_DRY_RUN_PLANNED_SCORES: i64 = 100_000;
 /// Beatmaps that may have raced a submission are recalculated again, until none did or this many
 /// passes ran.
-const MAX_CATCH_UP_PASSES: usize = 5;
+pub(crate) const MAX_CATCH_UP_PASSES: usize = 5;
 /// How far a racing submission's stored time can be from its beatmap's recalculation: score-service
 /// stores the time it inserts the score, after reading the player's best and before writing the
 /// first place, with a few database queries between them (score-service-rs a889166,
 /// `src/usecases/scores.rs`). 30 seconds leaves a wide margin over those.
-const RACE_MARGIN_SECONDS: i32 = 30;
+pub(crate) const RACE_MARGIN_SECONDS: i32 = 30;
 const PROGRESS_LOG_INTERVAL: usize = 1000;
 /// A beatmap whose transaction MySQL rolls back to break a deadlock is recalculated again, up to
 /// this many times in all. Beatmaps lock the `user_stats` rows of the players they share in the
@@ -41,13 +41,25 @@ const PROGRESS_LOG_INTERVAL: usize = 1000;
 const MAX_ATTEMPTS: usize = 3;
 
 /// A game mode with relax, autopilot or neither: a scores table and its stats.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Scope {
     pub mode: i32,
     pub rx: i32,
 }
 
 impl Scope {
+    /// Every scope there is: relax has no mania, and autopilot only has standard
+    pub const ALL: [Self; 8] = [
+        Self { mode: 0, rx: 0 },
+        Self { mode: 1, rx: 0 },
+        Self { mode: 2, rx: 0 },
+        Self { mode: 3, rx: 0 },
+        Self { mode: 0, rx: 1 },
+        Self { mode: 1, rx: 1 },
+        Self { mode: 2, rx: 1 },
+        Self { mode: 0, rx: 2 },
+    ];
+
     pub fn scores_table(self) -> &'static str {
         match self.rx {
             0 => "scores",
@@ -468,7 +480,7 @@ fn is_deadlock(error: &anyhow::Error) -> bool {
         .is_some_and(|code| code == "40001")
 }
 
-fn unix_time() -> anyhow::Result<i32> {
+pub(crate) fn unix_time() -> anyhow::Result<i32> {
     Ok(SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)?
         .as_secs()
@@ -539,7 +551,7 @@ async fn beatmaps_to_recalculate(
 
 /// Sleeps until `time` is more than RACE_MARGIN_SECONDS ago, so every write of a submission stored
 /// at `time` has happened.
-async fn wait_out_race_margin(time: i32) -> anyhow::Result<()> {
+pub(crate) async fn wait_out_race_margin(time: i32) -> anyhow::Result<()> {
     let seconds = time + RACE_MARGIN_SECONDS + 1 - unix_time()?;
     if let Ok(seconds) = u64::try_from(seconds) {
         tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
@@ -713,7 +725,7 @@ async fn recalculate_players(
             let (ctx, redis, run) = (ctx.clone(), redis.clone(), run.clone());
             async move {
                 let result = tokio::spawn(async move {
-                    players::recalculate_player(user_id, scope, ctx, &redis, &run).await
+                    players::recalculate_total_pp(user_id, scope, ctx, &redis, &run).await
                 })
                 .await;
                 (user_id, result)
@@ -896,10 +908,10 @@ pub async fn serve(context: Context) -> anyhow::Result<()> {
 fn recalculation_scopes(deploy_args: &DeployArgs) -> Vec<Scope> {
     let mut scopes = Vec::new();
     for &mode in &deploy_args.modes {
-        // Mania has no relax or autopilot, and only osu!standard has autopilot
         for &rx in &deploy_args.relax_bits {
-            if rx == 0 || (rx == 1 && mode != 3) || (rx == 2 && mode == 0) {
-                scopes.push(Scope { mode, rx });
+            let scope = Scope { mode, rx };
+            if Scope::ALL.contains(&scope) {
+                scopes.push(scope);
             }
         }
     }

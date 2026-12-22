@@ -10,7 +10,7 @@ The service runs different components based on the `APP_COMPONENT` environment v
 |-----------|-------------|
 | `api` | REST API server for PP calculation (default, port 8665) |
 | `deploy` | Production PP recalculation tool |
-| `processor` | AMQP consumer for rework recalculation queue |
+| `processor` | AMQP consumer for the rework recalculation and [repair](#repairs) queues |
 | `mass_recalc` | CLI to queue all users for rework recalculation |
 | `individual_recalc` | CLI to queue a single user for rework recalculation |
 
@@ -83,6 +83,22 @@ Without any `DEPLOY_*` variable set, it asks for the modes, relax bits, whether 
 ```bash
 APP_COMPONENT=deploy cargo run --release
 ```
+
+## Repairs
+
+What is derived from scores goes out of date when something other than a submission changes the scores, their player or their beatmap. A repair makes it right again: each player's best score on a beatmap, the beatmap's first place, and the player's pp, accuracy, ranked score, grade counts and place on the leaderboards. It doesn't calculate pp.
+
+The `processor` component runs repairs one at a time from the durable RabbitMQ queue `repairs`. To request one, publish a persistent JSON message with priority 1 to the default exchange, with the routing key `repairs`:
+
+| Message | Send it after | What it repairs |
+|---------|---------------|-----------------|
+| `{"type": "player", "user_id": 1001}` | restricting or unrestricting the player, wiping or rolling back their scores, `!overwrite` | The player's wrong bests, first places held by a score that can't hold them any more, first places the player should gain, and their stats |
+| `{"type": "beatmap", "beatmap_md5": "..."}` | changing the beatmap's status, or updating or deleting it (with the md5 its scores have) | Its bests and first places, and the stats of everyone with a best on it |
+| `{"type": "player_stats", "user_id": 1001, "mode": 0, "rx": 1}` | nothing: the other two queue these | The player's stats in one mode |
+
+The priority puts it ahead of the `player_stats` jobs that a beatmap queues. Publish it after the change is committed. A job reads the data as it is when it runs, so sending one twice, or for a change that was undone, does no harm.
+
+A job that fails three times moves to the queue `repairs_error`, with the error in the processor's log.
 
 ## Rework Recalculation
 

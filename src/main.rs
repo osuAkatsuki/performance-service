@@ -83,6 +83,7 @@ async fn main() -> anyhow::Result<()> {
     let context = Context {
         config,
         database,
+        amqp,
         amqp_channel,
         redis,
     };
