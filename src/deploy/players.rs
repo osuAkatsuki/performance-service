@@ -4,6 +4,7 @@
 use std::ops::DerefMut;
 use std::sync::Arc;
 
+use redis::aio::ConnectionManager;
 use redis::AsyncCommands;
 
 use super::rules::{self, Hits};
@@ -51,6 +52,7 @@ pub async fn recalculate_player(
     user_id: i32,
     scope: Scope,
     ctx: Arc<Context>,
+    redis: ConnectionManager,
     run: &RecalculationRun,
 ) -> anyhow::Result<()> {
     let (top_plays, ranked_scores) = top_plays(user_id, scope, ctx.clone(), run).await?;
@@ -83,7 +85,7 @@ pub async fn recalculate_player(
         "Player stats",
     );
 
-    update_leaderboards(user_id, scope, total_pp, ctx, run).await
+    update_leaderboards(user_id, scope, total_pp, ctx, redis, run).await
 }
 
 /// The player's top 100 best scores on ranked beatmaps by pp, and how many they have up to the
@@ -157,6 +159,7 @@ async fn update_leaderboards(
     scope: Scope,
     total_pp: u32,
     ctx: Arc<Context>,
+    mut redis: ConnectionManager,
     run: &RecalculationRun,
 ) -> anyhow::Result<()> {
     let (country, privileges): (String, i32) =
@@ -182,7 +185,6 @@ async fn update_leaderboards(
         return Ok(());
     }
 
-    let mut redis = ctx.redis.get_multiplexed_async_connection().await?;
     if privileges & 1 != 0 && active {
         let board = format!("ripple:{}", scope.redis_board());
         let _: () = redis.zadd(&board, user_id.to_string(), total_pp).await?;

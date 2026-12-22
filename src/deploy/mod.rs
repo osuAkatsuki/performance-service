@@ -703,14 +703,16 @@ async fn recalculate_players(
     concurrency: usize,
     ctx: Arc<Context>,
     run: Arc<RecalculationRun>,
-) -> usize {
+) -> anyhow::Result<usize> {
+    // Shared by every player: a connection each would use up the host's ports
+    let redis = ctx.redis.get_connection_manager().await?;
     let total = user_ids.len();
     let mut results = futures::stream::iter(user_ids)
         .map(|user_id| {
-            let (ctx, run) = (ctx.clone(), run.clone());
+            let (ctx, run, redis) = (ctx.clone(), run.clone(), redis.clone());
             async move {
                 let result = tokio::spawn(async move {
-                    players::recalculate_player(user_id, scope, ctx, &run).await
+                    players::recalculate_player(user_id, scope, ctx, redis, &run).await
                 })
                 .await;
                 (user_id, result)
@@ -734,7 +736,7 @@ async fn recalculate_players(
             log::info!(mode = scope.mode, rx = scope.rx, players_processed = processed, players_left = total - processed, failed = failed; "Player recalculation progress");
         }
     }
-    failed
+    Ok(failed)
 }
 
 pub async fn serve(context: Context) -> anyhow::Result<()> {
@@ -868,7 +870,7 @@ pub async fn serve(context: Context) -> anyhow::Result<()> {
                 ctx.clone(),
                 run.clone(),
             )
-            .await;
+            .await?;
         }
     }
 
