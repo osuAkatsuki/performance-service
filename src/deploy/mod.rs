@@ -68,6 +68,10 @@ impl Scope {
         }
     }
 
+    pub fn is_mania(self) -> bool {
+        self.mode == 3
+    }
+
     /// The `user_stats.mode` of the scope
     pub fn stats_mode(self) -> i32 {
         self.mode + 4 * self.rx
