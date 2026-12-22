@@ -6,6 +6,7 @@ mod beatmap;
 mod osu_files;
 mod players;
 mod rules;
+mod shared_redis;
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
@@ -22,6 +23,7 @@ use tokio::sync::Mutex;
 use crate::context::Context;
 use beatmap::{BeatmapOutcome, Change, FirstPlace, FirstPlaceChange, StatsChange};
 use osu_files::OsuFiles;
+use shared_redis::SharedRedis;
 
 const MAX_DRY_RUN_PLANNED_SCORES: i64 = 100_000;
 /// Beatmaps that may have raced a submission are recalculated again, until none did or this many
@@ -704,13 +706,14 @@ async fn recalculate_players(
     ctx: Arc<Context>,
     run: Arc<RecalculationRun>,
 ) -> usize {
+    let redis = Arc::new(SharedRedis::new(ctx.redis.clone()));
     let total = user_ids.len();
     let mut results = futures::stream::iter(user_ids)
         .map(|user_id| {
-            let (ctx, run) = (ctx.clone(), run.clone());
+            let (ctx, redis, run) = (ctx.clone(), redis.clone(), run.clone());
             async move {
                 let result = tokio::spawn(async move {
-                    players::recalculate_player(user_id, scope, ctx, &run).await
+                    players::recalculate_player(user_id, scope, ctx, &redis, &run).await
                 })
                 .await;
                 (user_id, result)
