@@ -40,7 +40,7 @@ struct PlayerScore {
     score: i32,
     time: i32,
     completed: i32,
-    chosen: bool,
+    is_overwrite: bool,
 }
 
 async fn with_another_best(
@@ -49,14 +49,12 @@ async fn with_another_best(
     ctx: Arc<Context>,
 ) -> anyhow::Result<BTreeSet<String>> {
     let scores: Vec<PlayerScore> = sqlx::query_as(&format!(
-        "SELECT s.id, s.beatmap_md5, s.pp, s.score, s.time, s.completed,
-            EXISTS (SELECT 1 FROM chosen_bests c WHERE c.rx = ? AND c.score_id = s.id) AS chosen
+        "SELECT s.id, s.beatmap_md5, s.pp, s.score, s.time, s.completed, s.is_overwrite
         FROM {} s
         INNER JOIN beatmaps b USING(beatmap_md5)
         WHERE s.userid = ? AND s.play_mode = ? AND s.completed IN (2, 3)",
         scope.scores_table()
     ))
-    .bind(scope.rx)
     .bind(user_id)
     .bind(scope.mode)
     .fetch_all(ctx.database.get().await?.deref_mut())
@@ -86,7 +84,7 @@ fn beatmaps_with_another_best(user_id: i32, scores: &[PlayerScore]) -> BTreeSet<
                     time: score.time,
                     // Irrelevant to which score is the player's best
                     user_is_public: true,
-                    chosen: score.chosen,
+                    is_overwrite: score.is_overwrite,
                 })
                 .collect();
             let bests: Vec<i64> = rules::bests(&plays).into_iter().map(|(_, id)| id).collect();
@@ -169,7 +167,7 @@ impl BestAndHolder {
             score: self.score,
             time: self.time,
             user_is_public: true,
-            chosen: false,
+            is_overwrite: false,
         };
         let holder = self.holder();
         let bests: Vec<&Play> = holder.iter().chain([&best]).collect();
@@ -184,7 +182,7 @@ impl BestAndHolder {
             score: self.holder_score?,
             time: self.holder_time?,
             user_is_public: self.holder_is_public,
-            chosen: false,
+            is_overwrite: false,
         })
     }
 }
@@ -294,15 +292,15 @@ mod tests {
             score: 1000,
             time: id as i32,
             completed,
-            chosen: false,
+            is_overwrite: false,
         }
     }
 
     #[test]
     fn only_beatmaps_whose_stored_best_is_wrong_are_visited() {
-        let chosen_over_more_pp = PlayerScore {
-            chosen: true,
-            ..score(8, "chosen", 50.0, 3)
+        let overwrite_of_more_pp = PlayerScore {
+            is_overwrite: true,
+            ..score(8, "overwritten", 50.0, 3)
         };
         let scores = [
             score(1, "right", 100.0, 3),
@@ -312,8 +310,8 @@ mod tests {
             score(5, "no best", 100.0, 2),
             score(6, "two bests", 100.0, 3),
             score(9, "two bests", 50.0, 3),
-            score(7, "chosen", 100.0, 2),
-            chosen_over_more_pp,
+            score(7, "overwritten", 100.0, 2),
+            overwrite_of_more_pp,
         ];
 
         let beatmaps = beatmaps_with_another_best(1, &scores);
