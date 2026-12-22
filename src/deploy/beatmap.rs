@@ -43,6 +43,8 @@ pub struct BeatmapScore {
     pub privileges: i32,
     /// The variants the player is exempt from automatic restriction in: 1 vanilla, 2 relax, 4 autopilot
     pub whitelist: i32,
+    /// Whether the player made it their best with bancho's !overwrite
+    pub is_overwrite: bool,
     /// Whether the run's filters select this score for new pp
     pub selected: bool,
 }
@@ -153,6 +155,7 @@ pub async fn recalculate_beatmap(
             s.completed, s.time, s.misses_count, s.300_count, s.100_count, s.50_count,
             s.gekis_count, s.katus_count, s.score, COALESCE(u.privileges, 0) AS privileges,
             COALESCE(u.whitelist, 0) AS whitelist,
+            s.is_overwrite,
             {selection} AS selected
         FROM {table} s
         INNER JOIN beatmaps b USING(beatmap_md5)
@@ -322,6 +325,7 @@ fn plan(scope: Scope, ranked: i32, scores: &[BeatmapScore], new_pp: &HashMap<i64
             score: score.total_score,
             time: score.time,
             user_is_public: score.privileges & 1 != 0,
+            is_overwrite: score.is_overwrite,
         })
         .collect();
     let best_ids: HashSet<i64> = rules::bests(&plays).into_iter().map(|(_, id)| id).collect();
@@ -702,6 +706,7 @@ mod tests {
             total_score,
             privileges: 3,
             whitelist: 0,
+            is_overwrite: false,
             selected: true,
         }
     }
