@@ -20,7 +20,7 @@ pub struct Play {
     pub time: i32,
     pub user_is_public: bool,
     /// Whether the player made it their best with bancho's !overwrite
-    pub chosen: bool,
+    pub is_overwrite: bool,
 }
 
 /// A player's best score on a beatmap: the most pp, then the highest score, then the earliest.
@@ -35,18 +35,18 @@ pub fn better_best(a: &Play, b: &Play) -> Ordering {
 /// The id of each player's best score among a beatmap's passed scores in one mode. A play the
 /// player chose with !overwrite takes their earlier ones out of the running, whatever their pp.
 pub fn bests(plays: &[Play]) -> Vec<(i32, i64)> {
-    let mut latest_choices: HashMap<i32, i64> = HashMap::new();
-    for play in plays.iter().filter(|play| play.chosen) {
-        let latest = latest_choices.entry(play.user_id).or_insert(play.id);
+    let mut latest_overwrites: HashMap<i32, i64> = HashMap::new();
+    for play in plays.iter().filter(|play| play.is_overwrite) {
+        let latest = latest_overwrites.entry(play.user_id).or_insert(play.id);
         *latest = play.id.max(*latest);
     }
 
     let mut candidates: Vec<&Play> = plays
         .iter()
         .filter(|play| {
-            latest_choices
+            latest_overwrites
                 .get(&play.user_id)
-                .is_none_or(|choice| play.id >= *choice)
+                .is_none_or(|overwrite| play.id >= *overwrite)
         })
         .collect();
     candidates.sort_by(|a, b| a.user_id.cmp(&b.user_id).then(better_best(a, b)));
@@ -304,13 +304,13 @@ mod tests {
             score,
             time,
             user_is_public: true,
-            chosen: false,
+            is_overwrite: false,
         }
     }
 
-    fn chosen(play: Play) -> Play {
+    fn overwrite(play: Play) -> Play {
         Play {
-            chosen: true,
+            is_overwrite: true,
             ..play
         }
     }
@@ -330,14 +330,14 @@ mod tests {
     }
 
     #[test]
-    fn a_chosen_play_stays_the_best_until_a_later_play_is_worth_more() {
+    fn an_overwrite_stays_the_best_until_a_later_play_is_worth_more() {
         let earlier = play(1, 7, 300.0, 900, 0);
-        let choice = chosen(play(2, 7, 100.0, 500, 0));
+        let overwriting = overwrite(play(2, 7, 100.0, 500, 0));
         let later_and_worse = play(3, 7, 80.0, 400, 0);
         let later_and_better = play(4, 7, 120.0, 600, 0);
         let other_player = play(5, 8, 50.0, 300, 0);
 
-        let mut plays = vec![earlier, choice, later_and_worse, other_player];
+        let mut plays = vec![earlier, overwriting, later_and_worse, other_player];
         assert_eq!(bests(&plays), vec![(7, 2), (8, 5)]);
 
         plays.push(later_and_better);
@@ -345,11 +345,11 @@ mod tests {
     }
 
     #[test]
-    fn the_latest_of_a_players_choices_counts() {
+    fn the_latest_of_a_players_overwrites_counts() {
         let plays = [
             play(1, 7, 300.0, 900, 0),
-            chosen(play(3, 7, 50.0, 300, 0)),
-            chosen(play(2, 7, 100.0, 500, 0)),
+            overwrite(play(3, 7, 50.0, 300, 0)),
+            overwrite(play(2, 7, 100.0, 500, 0)),
         ];
 
         assert_eq!(bests(&plays), vec![(7, 3)]);
