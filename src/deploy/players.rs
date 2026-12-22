@@ -4,10 +4,11 @@
 use std::ops::DerefMut;
 use std::sync::Arc;
 
-use redis::aio::ConnectionManager;
-use redis::AsyncCommands;
+use redis::aio::MultiplexedConnection;
+use redis::{AsyncCommands, RedisResult};
 
 use super::rules::{self, Hits};
+use super::shared_redis::SharedRedis;
 use super::{RecalculationRun, Scope};
 use crate::context::Context;
 
@@ -52,7 +53,7 @@ pub async fn recalculate_player(
     user_id: i32,
     scope: Scope,
     ctx: Arc<Context>,
-    redis: ConnectionManager,
+    redis: &SharedRedis,
     run: &RecalculationRun,
 ) -> anyhow::Result<()> {
     let (top_plays, ranked_scores) = top_plays(user_id, scope, ctx.clone(), run).await?;
@@ -159,7 +160,7 @@ async fn update_leaderboards(
     scope: Scope,
     total_pp: u32,
     ctx: Arc<Context>,
-    mut redis: ConnectionManager,
+    redis: &SharedRedis,
     run: &RecalculationRun,
 ) -> anyhow::Result<()> {
     let (country, privileges): (String, i32) =
@@ -185,7 +186,33 @@ async fn update_leaderboards(
         return Ok(());
     }
 
-    if privileges & 1 != 0 && active {
+    let on_leaderboards = privileges & 1 != 0 && active;
+    let mut connection = redis.connection().await?;
+    let written = write_leaderboards(
+        user_id,
+        scope,
+        total_pp,
+        on_leaderboards.then_some(country.as_str()),
+        &mut connection,
+    )
+    .await;
+    if written.is_err() {
+        redis.discard_connection();
+    }
+
+    Ok(written?)
+}
+
+/// Puts the player on the leaderboards if `listed_country` is given, and tells bancho to reload
+/// their stats either way.
+async fn write_leaderboards(
+    user_id: i32,
+    scope: Scope,
+    total_pp: u32,
+    listed_country: Option<&str>,
+    redis: &mut MultiplexedConnection,
+) -> RedisResult<()> {
+    if let Some(country) = listed_country {
         let board = format!("ripple:{}", scope.redis_board());
         let _: () = redis.zadd(&board, user_id.to_string(), total_pp).await?;
         // score-service keeps players of an unknown country off the country leaderboards
@@ -196,7 +223,6 @@ async fn update_leaderboards(
                 .await?;
         }
     }
-    let _: () = redis.publish("peppy:update_cached_stats", user_id).await?;
 
-    Ok(())
+    redis.publish("peppy:update_cached_stats", user_id).await
 }

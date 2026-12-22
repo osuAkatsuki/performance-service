@@ -6,6 +6,7 @@ mod beatmap;
 mod osu_files;
 mod players;
 mod rules;
+mod shared_redis;
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
@@ -22,6 +23,7 @@ use tokio::sync::Mutex;
 use crate::context::Context;
 use beatmap::{BeatmapOutcome, Change, FirstPlace, FirstPlaceChange, StatsChange};
 use osu_files::OsuFiles;
+use shared_redis::SharedRedis;
 
 const MAX_DRY_RUN_PLANNED_SCORES: i64 = 100_000;
 /// Beatmaps that may have raced a submission are recalculated again, until none did or this many
@@ -703,16 +705,15 @@ async fn recalculate_players(
     concurrency: usize,
     ctx: Arc<Context>,
     run: Arc<RecalculationRun>,
-) -> anyhow::Result<usize> {
-    // Shared by every player: a connection each would use up the host's ports
-    let redis = ctx.redis.get_connection_manager().await?;
+) -> usize {
+    let redis = Arc::new(SharedRedis::new(ctx.redis.clone()));
     let total = user_ids.len();
     let mut results = futures::stream::iter(user_ids)
         .map(|user_id| {
-            let (ctx, run, redis) = (ctx.clone(), run.clone(), redis.clone());
+            let (ctx, redis, run) = (ctx.clone(), redis.clone(), run.clone());
             async move {
                 let result = tokio::spawn(async move {
-                    players::recalculate_player(user_id, scope, ctx, redis, &run).await
+                    players::recalculate_player(user_id, scope, ctx, &redis, &run).await
                 })
                 .await;
                 (user_id, result)
@@ -736,7 +737,7 @@ async fn recalculate_players(
             log::info!(mode = scope.mode, rx = scope.rx, players_processed = processed, players_left = total - processed, failed = failed; "Player recalculation progress");
         }
     }
-    Ok(failed)
+    failed
 }
 
 pub async fn serve(context: Context) -> anyhow::Result<()> {
@@ -870,7 +871,7 @@ pub async fn serve(context: Context) -> anyhow::Result<()> {
                 ctx.clone(),
                 run.clone(),
             )
-            .await?;
+            .await;
         }
     }
 
