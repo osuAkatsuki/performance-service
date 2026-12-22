@@ -88,17 +88,30 @@ APP_COMPONENT=deploy cargo run --release
 
 What is derived from scores goes out of date when something other than a submission changes the scores, their player or their beatmap. A repair makes it right again: each player's best score on a beatmap, the beatmap's first place, and the player's pp, accuracy, ranked score, grade counts and place on the leaderboards. It doesn't calculate pp.
 
-The `processor` component runs repairs one at a time from the durable RabbitMQ queue `repairs`. It queues one itself for every player whose restriction starts or ends: every 10 seconds, it compares who is public in `users.privileges` with the last check, which it keeps in Redis. Whatever restricts a player only has to change their privileges.
+The `processor` component runs repairs one at a time from the durable RabbitMQ queue `repairs`. It finds most of what to repair itself, by comparing the database with its last check, which it keeps in Redis:
 
-To request a repair for anything else, publish a persistent JSON message with priority 1 to the default exchange, with the routing key `repairs`:
+| What changed | How it notices | Checked every |
+|--------------|----------------|---------------|
+| A restriction started or ended | `users.privileges` | 10 seconds |
+| A beatmap started or stopped being ranked, approved, loved or qualified | `beatmaps.ranked` | minute |
+| A beatmap was updated or deleted | First places whose md5 no beatmap has | 10 minutes |
+| A player's scores were removed, or another one was made their best | The service that did it asks | 10 seconds |
 
-| Message | Send it after | What it repairs |
-|---------|---------------|-----------------|
-| `{"type": "player", "user_id": 1001}` | wiping or rolling back the player's scores, `!overwrite` | The player's wrong bests, first places held by a score that can't hold them any more, first places the player should gain, and their stats |
-| `{"type": "beatmap", "beatmap_md5": "..."}` | changing the beatmap's status, or updating or deleting it (with the md5 its scores have) | Its bests and first places, and the stats of everyone with a best on it |
-| `{"type": "player_stats", "user_id": 1001, "mode": 0, "rx": 1}` | nothing: the other two queue these | The player's stats in one mode |
+To ask for a player's repair, add their id to a Redis set once the change is committed:
 
-The priority puts it ahead of the `player_stats` jobs that a beatmap queues. Publish it after the change is committed. A job reads the data as it is when it runs, so sending one twice, or for a change that was undone, does no harm.
+```
+SADD performance-service:repairs:requested_players 1001
+```
+
+The queue holds these jobs, as JSON:
+
+| Job | What it repairs |
+|-----|-----------------|
+| `{"type": "player", "user_id": 1001}` | The player's wrong bests, first places held by a score that can't hold them any more, first places the player should gain, and their stats |
+| `{"type": "beatmap", "beatmap_md5": "..."}` | The beatmap's bests and first places, and the stats of everyone with a best on it |
+| `{"type": "player_stats", "user_id": 1001, "mode": 0, "rx": 1}` | The player's stats in one mode. The other two queue these |
+
+Player jobs go ahead of the others. A job reads the data as it is when it runs, so queueing one twice, or for a change that was undone, does no harm.
 
 A job that fails three times moves to the queue `repairs_error`, with the error in the processor's log.
 

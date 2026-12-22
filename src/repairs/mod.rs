@@ -5,9 +5,9 @@
 //! A job only names what to check. It reads everything else as it is when the job runs, so running
 //! one twice, late, or after its cause was undone is harmless.
 
+mod changes;
 mod outdated_beatmaps;
 mod queue;
-mod restrictions;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,8 +19,8 @@ use crate::deploy::{players, unix_time, wait_out_race_margin};
 use crate::deploy::{Scope, MAX_CATCH_UP_PASSES, RACE_MARGIN_SECONDS};
 use queue::RepairQueue;
 
+pub use changes::watch as watch_for_changes;
 pub use queue::serve;
-pub use restrictions::watch as watch_restrictions;
 
 /// A submission that read the player or the beatmap before it changed may not have stored its score
 /// yet when the job starts. This gives it time to, so that the job sees it.
@@ -35,7 +35,7 @@ pub enum RepairJob {
     /// The beatmap changed: its status, its version, or that it exists
     Beatmap { beatmap_md5: String },
     /// The player or their scores changed: a restriction or its end, a wipe, a rollback, or a
-    /// score they chose as their best. The processor queues those of restrictions itself.
+    /// score they chose as their best
     Player { user_id: i32 },
     /// The player's best score on some beatmap changed. Beatmap and player jobs queue these.
     PlayerStats { user_id: i32, mode: i32, rx: i32 },
@@ -230,7 +230,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn jobs_are_read_from_the_json_other_services_send() {
+    fn jobs_are_read_from_json() {
         let read = |json: &str| serde_json::from_str::<RepairJob>(json).ok();
 
         assert_eq!(

@@ -604,10 +604,10 @@ pub async fn serve(context: Context) -> anyhow::Result<()> {
     // Tasks of their own, because calculating a rework blocks the task it runs in
     let mut reworks = tokio::spawn(recalculate_reworks(context.clone()));
     let mut repairs = tokio::spawn(repairs::serve(context.clone()));
-    let mut restrictions = tokio::spawn(repairs::watch_restrictions(context));
+    let mut changes = tokio::spawn(repairs::watch_for_changes(context));
     tokio::select! {
         result = &mut reworks => result?,
         result = &mut repairs => result?,
-        result = &mut restrictions => Ok(result?),
+        result = &mut changes => Ok(result?),
     }
 }
