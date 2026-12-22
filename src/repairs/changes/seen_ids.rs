@@ -32,6 +32,12 @@ impl SeenIds {
         now: &[i32],
         redis: &mut MultiplexedConnection,
     ) -> anyhow::Result<Vec<i32>> {
+        // An id has a bit at its place, which a negative one can't have
+        anyhow::ensure!(
+            now.iter().all(|id| *id >= 0),
+            "{} has a negative id",
+            self.name
+        );
         let now = IdSet::new(now);
         let (seen, unqueued): (Option<Vec<u8>>, Option<Vec<u8>>) =
             redis.mget(&[self.seen_key(), self.unqueued_key()]).await?;

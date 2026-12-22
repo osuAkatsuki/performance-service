@@ -29,6 +29,8 @@ const RANKED_BEATMAPS: SeenIds = SeenIds::new("ranked_beatmaps");
 const LOVED_BEATMAPS: SeenIds = SeenIds::new("loved_beatmaps");
 /// The Redis set that services add the ids of players to, to have them repaired
 const REQUESTED_PLAYERS_KEY: &str = "performance-service:repairs:requested_players";
+/// The requests that the last check may not have queued
+const UNQUEUED_REQUESTS_KEY: &str = "performance-service:repairs:unqueued_requested_players";
 
 /// Checks until the process stops. What a failed check missed, the next one finds.
 pub async fn watch(ctx: Arc<Context>) {
@@ -73,15 +75,29 @@ async fn check_restrictions(ctx: &Context) -> anyhow::Result<()> {
 /// Players whose scores a service removed, or chose another best among.
 async fn check_requests(ctx: &Context) -> anyhow::Result<()> {
     let mut redis = ctx.redis.get_multiplexed_async_connection().await?;
-    let mut requested: Vec<i32> = redis.smembers(REQUESTED_PLAYERS_KEY).await?;
-    requested.truncate(MAX_CHANGES_PER_CHECK);
-    if requested.is_empty() {
+    // Set aside first, so that a request made while these are queued isn't removed with them
+    if redis.exists(REQUESTED_PLAYERS_KEY).await? {
+        let _: bool = redis
+            .rename_nx(REQUESTED_PLAYERS_KEY, UNQUEUED_REQUESTS_KEY)
+            .await?;
+    }
+    let mut requests: Vec<String> = redis.smembers(UNQUEUED_REQUESTS_KEY).await?;
+    requests.truncate(MAX_CHANGES_PER_CHECK);
+    if requests.is_empty() {
         return Ok(());
     }
 
-    queue(ctx, "request", player_jobs(&requested)).await?;
-    // A request made since then is dropped too, but the job waits before it reads the scores
-    Ok(redis.srem(REQUESTED_PLAYERS_KEY, requested).await?)
+    let mut user_ids = Vec::new();
+    for request in &requests {
+        match request.parse() {
+            Ok(user_id) => user_ids.push(user_id),
+            Err(_) => {
+                log::error!(request = request; "Ignoring a repair request that isn't a player id")
+            }
+        }
+    }
+    queue(ctx, "request", player_jobs(&user_ids)).await?;
+    Ok(redis.srem(UNQUEUED_REQUESTS_KEY, requests).await?)
 }
 
 /// Beatmaps that started or stopped being ranked (or approved), or loved (or qualified). The first
@@ -130,6 +146,11 @@ async fn played_beatmaps(beatmap_ids: &[i32], ctx: &Context) -> anyhow::Result<V
 /// Beatmaps that were updated or deleted. Their scores keep the old md5, which no beatmap has any
 /// more, and so do their first places until the repair removes them.
 async fn check_removed(ctx: &Context) -> anyhow::Result<()> {
+    // They are found until they are repaired, so while jobs wait, some may be queued already
+    if open_queue(ctx).await?.has_waiting_jobs().await? {
+        return Ok(());
+    }
+
     let removed: Vec<String> = sqlx::query_scalar(
         "SELECT DISTINCT f.beatmap_md5 FROM scores_first f
         LEFT JOIN beatmaps b ON b.beatmap_md5 = f.beatmap_md5
@@ -160,11 +181,15 @@ async fn queue(ctx: &Context, cause: &str, jobs: Vec<RepairJob>) -> anyhow::Resu
     if jobs.is_empty() {
         return Ok(());
     }
-    // Opened for each change, so that a lost connection to RabbitMQ doesn't outlive a check
-    let queue = RepairQueue::declare(ctx.amqp.get().await?.create_channel().await?).await?;
+    let queue = open_queue(ctx).await?;
     for job in jobs {
         log::info!(cause = cause, job:? = job; "Queueing a repair");
         queue.publish(&job).await?;
     }
     Ok(())
+}
+
+/// Opens it for each check, so that a lost connection to RabbitMQ doesn't outlive one.
+async fn open_queue(ctx: &Context) -> anyhow::Result<RepairQueue> {
+    RepairQueue::declare(ctx.amqp.get().await?.create_channel().await?).await
 }

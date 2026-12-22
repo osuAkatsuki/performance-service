@@ -109,9 +109,9 @@ The queue holds these jobs, as JSON:
 |-----|-----------------|
 | `{"type": "player", "user_id": 1001}` | The player's wrong bests, first places held by a score that can't hold them any more, first places the player should gain, and their stats |
 | `{"type": "beatmap", "beatmap_md5": "..."}` | The beatmap's bests and first places, and the stats of everyone with a best on it |
-| `{"type": "player_stats", "user_id": 1001, "mode": 0, "rx": 1}` | The player's stats in one mode. The other two queue these, behind any of their own kind |
+| `{"type": "player_stats", "user_id": 1001, "mode": 0, "rx": 1}` | The player's stats in one mode. The other two queue these |
 
-A job reads the data as it is when it runs, so queueing one twice, or for a change that was undone, does no harm.
+Player jobs go ahead of the others. A job reads the data as it is when it runs, so queueing one twice, or for a change that was undone, does no harm.
 
 A job that fails three times moves to the queue `repairs_error`, with the error in the processor's log.
 

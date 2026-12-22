@@ -26,8 +26,8 @@ const RETRY_DELAYS: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs
 /// retry continues where the attempt before it stopped, because repaired beatmaps need nothing.
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(8 * 60);
 const PERSISTENT: u8 = 2;
-/// The queue's priorities are 0 and 1. A beatmap can queue thousands of player stats jobs, which
-/// shouldn't hold up the first places of a restricted player.
+/// The queue's priorities are 0 and 1. Thousands of beatmaps can change at once, and one can queue
+/// thousands of player stats jobs, which shouldn't hold up the first places of a restricted player.
 const MAX_PRIORITY: u8 = 1;
 
 pub struct RepairQueue {
@@ -69,11 +69,24 @@ impl RepairQueue {
         Ok(Self { channel })
     }
 
+    /// Whether there are jobs besides the one that is running.
+    pub async fn has_waiting_jobs(&self) -> anyhow::Result<bool> {
+        let only_look = QueueDeclareOptions {
+            passive: true,
+            ..Default::default()
+        };
+        let queue = self
+            .channel
+            .queue_declare(QUEUE, only_look, FieldTable::default())
+            .await?;
+        Ok(queue.message_count() > 0)
+    }
+
     /// Returns once RabbitMQ has the job on disk.
     pub async fn publish(&self, job: &RepairJob) -> anyhow::Result<()> {
         let priority = match job {
-            RepairJob::Beatmap { .. } | RepairJob::Player { .. } => MAX_PRIORITY,
-            RepairJob::PlayerStats { .. } => 0,
+            RepairJob::Player { .. } => MAX_PRIORITY,
+            RepairJob::Beatmap { .. } | RepairJob::PlayerStats { .. } => 0,
         };
         let confirmation = self
             .channel
