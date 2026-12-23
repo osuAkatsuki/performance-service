@@ -16,7 +16,7 @@ pub struct Play {
     pub id: i64,
     pub user_id: i32,
     pub pp: f32,
-    pub score: i32,
+    pub score: i64,
     pub time: i32,
     pub user_is_public: bool,
     /// Whether the player made it their best with bancho's !overwrite
@@ -310,7 +310,7 @@ impl GradeCounts {
 mod tests {
     use super::*;
 
-    fn play(id: i64, user_id: i32, pp: f32, score: i32, time: i32) -> Play {
+    fn play(id: i64, user_id: i32, pp: f32, score: i64, time: i32) -> Play {
         Play {
             id,
             user_id,

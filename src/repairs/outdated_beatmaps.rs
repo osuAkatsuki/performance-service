@@ -37,7 +37,7 @@ struct PlayerScore {
     id: i64,
     beatmap_md5: String,
     pp: f32,
-    score: i32,
+    score: i64,
     time: i32,
     completed: i32,
     is_overwrite: bool,
@@ -144,12 +144,12 @@ struct BestAndHolder {
     ranked: i32,
     id: i64,
     pp: f32,
-    score: i32,
+    score: i64,
     time: i32,
     holder_id: Option<i64>,
     holder_user_id: Option<i32>,
     holder_pp: Option<f32>,
-    holder_score: Option<i32>,
+    holder_score: Option<i64>,
     holder_time: Option<i32>,
     holder_is_public: bool,
 }
@@ -352,5 +352,16 @@ mod tests {
             ranked: 0,
             ..best_and_holder(100.0, 50, None)
         }));
+    }
+
+    #[test]
+    fn a_player_should_hold_first_places_with_scores_over_the_32_bit_limit() {
+        let best = BestAndHolder {
+            score: 5_000_000_000,
+            holder_score: Some(2_100_000_000),
+            ..best_and_holder(100.0, 50, Some((100.0, 40, true)))
+        };
+
+        assert!(best.should_hold(10, RankingMetric::for_rx(0)));
     }
 }
