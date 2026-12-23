@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 #[derive(clap::Parser, Clone)]
 pub struct Config {
     #[clap(long, env)]
@@ -62,4 +64,8 @@ pub struct Config {
 
     #[clap(long, env)]
     pub beatmaps_service_base_url: String,
+
+    /// A folder of `<beatmap_id>.osu` files, such as one synced from beatmaps-service's storage
+    #[clap(long, env)]
+    pub osu_files_dir: Option<PathBuf>,
 }
