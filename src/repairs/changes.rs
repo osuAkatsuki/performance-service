@@ -4,6 +4,9 @@
 //! Comparing the database with the last check finds every change, whoever made it, including those
 //! made while nothing was checking. Services only have to ask for repairs of players whose scores
 //! they changed, which leaves nothing to compare.
+//!
+//! One check knows of no change: it goes through all players, a few at a time, for anything that
+//! went wrong without the others noticing.
 
 mod id_set;
 mod seen_ids;
@@ -17,10 +20,13 @@ use redis::AsyncCommands;
 
 use self::seen_ids::SeenIds;
 use super::queue::RepairQueue;
-use super::RepairJob;
+use super::{outdated_beatmaps, RepairJob};
 use crate::context::Context;
+use crate::deploy::{players, Scope};
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
+/// The player with the most scores takes almost a minute alone
+const PLAYERS_CHECK_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// How many changes one check handles, so that it finishes in time. The next ones handle the rest.
 const MAX_CHANGES_PER_CHECK: usize = 1000;
 
@@ -31,19 +37,34 @@ const LOVED_BEATMAPS: SeenIds = SeenIds::new("loved_beatmaps");
 const REQUESTED_PLAYERS_KEY: &str = "performance-service:repairs:requested_players";
 /// The requests that the last check may not have queued
 const UNQUEUED_REQUESTS_KEY: &str = "performance-service:repairs:unqueued_requested_players";
+/// The Redis key of the player that the check of all players reached
+const LAST_CHECKED_PLAYER_KEY: &str = "performance-service:repairs:last_checked_player";
+/// Everyone's turn comes about once a week, for around a second of database work each minute
+const PLAYERS_PER_MINUTE: i64 = 15;
 
 /// Checks until the process stops. What a failed check missed, the next one finds.
 pub async fn watch(ctx: Arc<Context>) {
     let seconds = Duration::from_secs;
     tokio::join!(
-        repeat("restrictions", seconds(10), || check_restrictions(&ctx)),
-        repeat("requests", seconds(10), || check_requests(&ctx)),
-        repeat("beatmap statuses", seconds(60), || check_statuses(&ctx)),
-        repeat("removed beatmaps", seconds(600), || check_removed(&ctx)),
+        repeat("restrictions", seconds(10), CHECK_TIMEOUT, || {
+            check_restrictions(&ctx)
+        }),
+        repeat("requests", seconds(10), CHECK_TIMEOUT, || check_requests(
+            &ctx
+        )),
+        repeat("beatmap statuses", seconds(60), CHECK_TIMEOUT, || {
+            check_statuses(&ctx)
+        }),
+        repeat("removed beatmaps", seconds(600), CHECK_TIMEOUT, || {
+            check_removed(&ctx)
+        }),
+        repeat("all players", seconds(60), PLAYERS_CHECK_TIMEOUT, || {
+            check_next_players(&ctx)
+        }),
     );
 }
 
-async fn repeat<F>(what: &str, interval: Duration, mut check: impl FnMut() -> F)
+async fn repeat<F>(what: &str, interval: Duration, timeout: Duration, mut check: impl FnMut() -> F)
 where
     F: Future<Output = anyhow::Result<()>>,
 {
@@ -51,10 +72,10 @@ where
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         interval.tick().await;
-        let failure = match tokio::time::timeout(CHECK_TIMEOUT, check()).await {
+        let failure = match tokio::time::timeout(timeout, check()).await {
             Ok(Ok(())) => continue,
             Ok(Err(e)) => format!("{e:#}"),
-            Err(_) => format!("still running after {CHECK_TIMEOUT:?}"),
+            Err(_) => format!("still running after {timeout:?}"),
         };
         log::error!(what = what, error = failure; "Failed to check for changes to repair");
     }
@@ -161,6 +182,41 @@ async fn check_removed(ctx: &Context) -> anyhow::Result<()> {
     .fetch_all(ctx.database.get().await?.deref_mut())
     .await?;
     queue(ctx, "removed beatmap", beatmap_jobs(removed)).await
+}
+
+/// The next few of all players.
+async fn check_next_players(ctx: &Arc<Context>) -> anyhow::Result<()> {
+    let mut redis = ctx.redis.get_multiplexed_async_connection().await?;
+    let last_checked: Option<i32> = redis.get(LAST_CHECKED_PLAYER_KEY).await?;
+    let user_ids: Vec<i32> =
+        sqlx::query_scalar("SELECT id FROM users WHERE id > ? ORDER BY id LIMIT ?")
+            .bind(last_checked.unwrap_or(0))
+            .bind(PLAYERS_PER_MINUTE)
+            .fetch_all(ctx.database.get().await?.deref_mut())
+            .await?;
+    if user_ids.is_empty() {
+        log::info!("Checked all players; starting over");
+        return Ok(redis.del(LAST_CHECKED_PLAYER_KEY).await?);
+    }
+
+    for user_id in user_ids {
+        // Saved first, so that a player whose check keeps failing doesn't hold up the others
+        let _: () = redis.set(LAST_CHECKED_PLAYER_KEY, user_id).await?;
+        if needs_repair(user_id, ctx).await? {
+            queue(ctx, "check of all players", player_jobs(&[user_id])).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn needs_repair(user_id: i32, ctx: &Arc<Context>) -> anyhow::Result<bool> {
+    for scope in Scope::ALL {
+        let outdated = outdated_beatmaps::for_player(user_id, scope, ctx.clone()).await?;
+        if !outdated.is_empty() || players::stats_are_wrong(user_id, scope, ctx).await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn player_jobs(user_ids: &[i32]) -> Vec<RepairJob> {

@@ -148,6 +148,17 @@ impl BestScoreStats {
             grades,
         }
     }
+
+    /// Whether they are the same, except for how score-service rounds the accuracy.
+    fn matches(&self, other: &Self) -> bool {
+        const ACCURACY_TOLERANCE: f64 = 0.01;
+        let same_accuracy = (self.avg_accuracy - other.avg_accuracy).abs() < ACCURACY_TOLERANCE;
+        same_accuracy
+            && Self {
+                avg_accuracy: other.avg_accuracy,
+                ..*self
+            } == *other
+    }
 }
 
 /// Rebuilds a player's pp, accuracy, ranked score and grade counts from their best scores, and
@@ -158,28 +169,8 @@ pub async fn rebuild_stats(
     ctx: Arc<Context>,
     redis: &SharedRedis,
 ) -> anyhow::Result<()> {
-    let old: Option<BestScoreStats> = sqlx::query_as(
-        "SELECT pp, avg_accuracy, ranked_score, xh_count, x_count, sh_count, s_count, a_count,
-            b_count, c_count, d_count
-        FROM user_stats WHERE user_id = ? AND mode = ?",
-    )
-    .bind(user_id)
-    .bind(scope.stats_mode())
-    .fetch_optional(ctx.database.get().await?.deref_mut())
-    .await?;
-
-    let table = scope.scores_table();
-    let bests: Vec<RankedBest> = sqlx::query_as(&format!(
-        "SELECT {SCORE_COLUMNS}, s.score, s.mods FROM {table} s
-        INNER JOIN beatmaps b USING(beatmap_md5)
-        WHERE s.userid = ? AND s.play_mode = ? AND s.completed = 3 AND b.ranked IN (2, 3)
-        ORDER BY s.pp DESC"
-    ))
-    .bind(user_id)
-    .bind(scope.mode)
-    .fetch_all(ctx.database.get().await?.deref_mut())
-    .await?;
-    let new = BestScoreStats::new(&bests, scope.mode);
+    let old = stored_stats(user_id, scope, &ctx).await?;
+    let new = stats_from_bests(user_id, scope, &ctx).await?;
 
     if old != Some(new) {
         sqlx::query(
@@ -210,6 +201,51 @@ pub async fn rebuild_stats(
         rebuild_mania_key_stats(user_id, ctx.clone()).await?;
     }
     update_leaderboards(user_id, scope, new.pp, ctx, redis).await
+}
+
+/// Whether the player's stored stats differ from what their best scores add up to. Their 4K and 7K
+/// stats and their places on the leaderboards aren't compared.
+pub async fn stats_are_wrong(user_id: i32, scope: Scope, ctx: &Context) -> anyhow::Result<bool> {
+    let Some(stored) = stored_stats(user_id, scope, ctx).await? else {
+        return Ok(false);
+    };
+    Ok(!stored.matches(&stats_from_bests(user_id, scope, ctx).await?))
+}
+
+async fn stored_stats(
+    user_id: i32,
+    scope: Scope,
+    ctx: &Context,
+) -> anyhow::Result<Option<BestScoreStats>> {
+    let stats = sqlx::query_as(
+        "SELECT pp, avg_accuracy, ranked_score, xh_count, x_count, sh_count, s_count, a_count,
+            b_count, c_count, d_count
+        FROM user_stats WHERE user_id = ? AND mode = ?",
+    )
+    .bind(user_id)
+    .bind(scope.stats_mode())
+    .fetch_optional(ctx.database.get().await?.deref_mut())
+    .await?;
+    Ok(stats)
+}
+
+async fn stats_from_bests(
+    user_id: i32,
+    scope: Scope,
+    ctx: &Context,
+) -> anyhow::Result<BestScoreStats> {
+    let table = scope.scores_table();
+    let bests: Vec<RankedBest> = sqlx::query_as(&format!(
+        "SELECT {SCORE_COLUMNS}, s.score, s.mods FROM {table} s
+        INNER JOIN beatmaps b USING(beatmap_md5)
+        WHERE s.userid = ? AND s.play_mode = ? AND s.completed = 3 AND b.ranked IN (2, 3)
+        ORDER BY s.pp DESC"
+    ))
+    .bind(user_id)
+    .bind(scope.mode)
+    .fetch_all(ctx.database.get().await?.deref_mut())
+    .await?;
+    Ok(BestScoreStats::new(&bests, scope.mode))
 }
 
 /// The key counts of mania that have a leaderboard of their own.
@@ -480,6 +516,22 @@ mod tests {
             key_count,
             time,
         }
+    }
+
+    #[test]
+    fn stats_match_despite_rounding_of_the_accuracy() {
+        let stats = BestScoreStats::new(&[], 0);
+        let with_accuracy = |avg_accuracy| BestScoreStats {
+            avg_accuracy,
+            ..stats
+        };
+
+        assert!(with_accuracy(98.123456).matches(&with_accuracy(98.123457)));
+        assert!(!with_accuracy(98.1).matches(&with_accuracy(98.2)));
+        assert!(!stats.matches(&BestScoreStats {
+            ranked_score: 1,
+            ..stats
+        }));
     }
 
     #[test]
