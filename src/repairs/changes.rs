@@ -26,8 +26,10 @@ use crate::deploy::{players, Scope};
 use crate::periodic::repeat;
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
-/// For the checks that read a lot: the player with the most scores takes almost a minute alone
-const LONG_CHECK_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// The player with the most scores takes almost a minute alone
+const PLAYERS_CHECK_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// Around 900 beatmaps take 8 minutes, mostly to fetch their files
+const PP_RETRY_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// How many changes one check handles, so that it finishes in time. The next ones handle the rest.
 const MAX_CHANGES_PER_CHECK: usize = 1000;
 
@@ -59,13 +61,13 @@ pub async fn watch(ctx: Arc<Context>) {
         repeat("removed beatmaps", seconds(600), CHECK_TIMEOUT, || {
             check_removed(&ctx)
         }),
-        repeat("all players", seconds(60), LONG_CHECK_TIMEOUT, || {
+        repeat("all players", seconds(60), PLAYERS_CHECK_TIMEOUT, || {
             check_next_players(&ctx)
         }),
         repeat(
             "plays without pp",
             seconds(6 * 60 * 60),
-            LONG_CHECK_TIMEOUT,
+            PP_RETRY_TIMEOUT,
             || { zero_pp::retry(&ctx) }
         ),
     );
