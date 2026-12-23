@@ -211,7 +211,7 @@ impl PpCaps {
 
 const FLASHLIGHT: i32 = 1 << 10;
 
-async fn load_pp_caps(scopes: &[Scope], ctx: Arc<Context>) -> anyhow::Result<HashMap<i32, PpCaps>> {
+pub(crate) async fn load_pp_caps(scopes: &[Scope], ctx: Arc<Context>) -> anyhow::Result<HashMap<i32, PpCaps>> {
     let caps: Vec<PpCaps> = sqlx::query_as(
         "SELECT CAST(gamemode AS SIGNED) AS gamemode, CAST(pp AS SIGNED) AS pp,
             CAST(relax_pp AS SIGNED) AS relax_pp, CAST(autopilot_pp AS SIGNED) AS autopilot_pp,

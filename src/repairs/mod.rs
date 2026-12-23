@@ -1,6 +1,7 @@
 //! Repairs make what is derived from scores right again after something changed the scores, their
 //! player or their beatmap: each player's best score on a beatmap, the beatmap's first place, and
-//! the player's stats and place on the leaderboards. Scores keep the pp they have.
+//! the player's stats and place on the leaderboards. Scores keep the pp they have; only recent ones
+//! with 0 pp are calculated again.
 //!
 //! A job only names what to check. It reads everything else as it is when the job runs, so running
 //! one twice, late, or after its cause was undone is harmless.

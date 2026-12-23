@@ -10,6 +10,7 @@
 
 mod id_set;
 mod seen_ids;
+mod zero_pp;
 
 use std::future::Future;
 use std::ops::DerefMut;
@@ -25,8 +26,8 @@ use crate::context::Context;
 use crate::deploy::{players, Scope};
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
-/// The player with the most scores takes almost a minute alone
-const PLAYERS_CHECK_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// For the checks that read a lot: the player with the most scores takes almost a minute alone
+const LONG_CHECK_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// How many changes one check handles, so that it finishes in time. The next ones handle the rest.
 const MAX_CHANGES_PER_CHECK: usize = 1000;
 
@@ -58,9 +59,15 @@ pub async fn watch(ctx: Arc<Context>) {
         repeat("removed beatmaps", seconds(600), CHECK_TIMEOUT, || {
             check_removed(&ctx)
         }),
-        repeat("all players", seconds(60), PLAYERS_CHECK_TIMEOUT, || {
+        repeat("all players", seconds(60), LONG_CHECK_TIMEOUT, || {
             check_next_players(&ctx)
         }),
+        repeat(
+            "plays without pp",
+            seconds(6 * 60 * 60),
+            LONG_CHECK_TIMEOUT,
+            || { zero_pp::retry(&ctx) }
+        ),
     );
 }
 
