@@ -38,8 +38,7 @@ For each scope (a mode with vanilla, relax or autopilot), it:
    passed, until none is left (at most 5 passes). This adds about a minute per scope.
 3. **Recalculates the stats of every player whose scores changed** (with `DEPLOY_TOTAL_PP=1`):
    total pp and average accuracy as score-service computes them, their Redis leaderboard places
-   (public players with a ranked score in the last 60 days are listed, and restricted ones are taken
-   off), and a cached stats refresh.
+   (public players who gained pp in the last 60 days are listed), and a cached stats refresh.
 
 `scores_first` stores each score id once, and vanilla and relax score ids overlap. A first place
 whose score id is already another first place is left as it is and counted as a conflict.

@@ -99,7 +99,9 @@ The `processor` component runs repairs one at a time from the durable RabbitMQ q
 | A play from the last 7 days got 0 pp because it couldn't be calculated | Calculates the plays with 0 pp on that beatmap again | 6 hours |
 | Anything else | A player's bests, first places or stats don't match their scores | week, a few players each minute |
 
-The last one is a safety net. When it finds something, the log says `Queueing a repair` with the cause `check of all players`, and something is changing scores or stats without a repair. It doesn't compare the leaderboards in Redis.
+The last one is a safety net. When it finds something, the log says `Queueing a repair` with the cause `check of all players`, and something is changing scores or stats without a repair.
+
+The leaderboards in Redis (`ripple:leaderboard:std`, `ripple:relaxboard:std:ca`, ...) list public players who gained pp in the last 60 days. Players drop off with time and can move to another country, so every 5 minutes the processor compares all of them with the database and corrects the players who differ. The log says `Correcting leaderboards`.
 
 To ask for a player's repair, add their id to a Redis set once the change is committed:
 

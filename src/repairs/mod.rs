@@ -16,7 +16,7 @@ use std::time::Duration;
 use crate::context::Context;
 use crate::deploy::beatmap::BeatmapRepair;
 use crate::deploy::shared_redis::SharedRedis;
-use crate::deploy::{players, unix_time, wait_out_race_margin};
+use crate::deploy::{leaderboards, players, unix_time, wait_out_race_margin};
 use crate::deploy::{Scope, MAX_CATCH_UP_PASSES, RACE_MARGIN_SECONDS};
 use queue::RepairQueue;
 
@@ -90,6 +90,11 @@ impl Repairer {
 
     async fn repair_player(&self, user_id: i32) -> anyhow::Result<()> {
         tokio::time::sleep(SUBMISSION_GRACE).await;
+        // First, because a restricted player's first places can take many minutes to hand over
+        for scope in Scope::ALL {
+            leaderboards::update_player(user_id, scope, &self.ctx, &self.redis).await?;
+        }
+
         let mut beatmaps_left = MAX_BEATMAPS_PER_JOB;
         for scope in Scope::ALL {
             if !self
