@@ -39,7 +39,8 @@ pub struct CalculateResponse {
     pub od: f32,
     pub max_combo: i32,
     /// The total scores the play can really have, since osu! sends them wrapped to 32 bits: see
-    /// `usecases::total_score`. Only for vanilla osu!standard plays with their own hit counts.
+    /// `usecases::total_score`. Only for vanilla osu!standard plays with their own hit counts and
+    /// without ScoreV2.
     pub possible_total_scores: Option<Vec<i64>>,
 }
 

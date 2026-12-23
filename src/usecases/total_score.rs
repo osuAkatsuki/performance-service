@@ -10,7 +10,7 @@ use vanilla_pp::model::hit_object::HitObjectKind;
 use vanilla_pp::osu::OsuDifficultyAttributes;
 use vanilla_pp::Beatmap;
 
-const WRAP: usize = 1 << 32;
+const WRAP: i64 = 1 << 32;
 
 /// A completed spin past the ones a spinner needs is worth the most, and osu! counts at most 477 a minute.
 const MAX_SPINNER_SCORE_PER_SECOND: f64 = 1100.0 * 477.0 / 60.0;
@@ -26,6 +26,8 @@ pub struct Hits {
 
 /// The total scores a play can really have, given the one osu! sent. None means that the play can't have been scored
 /// like this; more than one that its hits and combo can't tell them apart.
+///
+/// Doesn't apply to plays with ScoreV2, which scores differently and only goes up to about a million.
 pub fn possible_total_scores(
     sent: i64,
     hits: &Hits,
@@ -33,10 +35,9 @@ pub fn possible_total_scores(
     difficulty: &OsuDifficultyAttributes,
 ) -> Vec<i64> {
     let range = total_score_range(hits, beatmap, difficulty);
-    (sent..=*range.end())
-        .step_by(WRAP)
-        .filter(|score| range.contains(score))
-        .collect()
+    let lowest = *range.start();
+    let first = lowest + (sent.rem_euclid(WRAP) - lowest.rem_euclid(WRAP)).rem_euclid(WRAP);
+    (first..=*range.end()).step_by(WRAP as usize).collect()
 }
 
 /// Every hit is worth its value, plus its value * (the combo before it - 1) * multipliers / 25.
@@ -45,8 +46,9 @@ fn total_score_range(
     beatmap: &Beatmap,
     difficulty: &OsuDifficultyAttributes,
 ) -> RangeInclusive<i64> {
-    let hit_count = f64::from(hits.n300 + hits.n100 + hits.n50);
-    let hit_value = f64::from(300 * hits.n300 + 100 * hits.n100 + 50 * hits.n50);
+    let [n300, n100, n50] = [hits.n300, hits.n100, hits.n50].map(f64::from);
+    let hit_count = n300 + n100 + n50;
+    let hit_value = 300.0 * n300 + 100.0 * n100 + 50.0 * n50;
     let max_combo = f64::from(hits.max_combo);
     let beatmap_max_combo = f64::from(difficulty.max_combo);
     let multiplier = difficulty.legacy_score_base_multiplier * mod_multiplier(hits.mods) / 25.0;
@@ -60,7 +62,7 @@ fn total_score_range(
     // Each combo missing from a full combo costs at most a 300 at the beatmap's full combo, and so does each hit that
     // isn't a 300 cost at most the rest of a 300 at the play's longest combo.
     let missing_combo = (beatmap_max_combo - max_combo).max(0.0);
-    let missing_hit_value = f64::from(200 * hits.n100 + 250 * hits.n50);
+    let missing_hit_value = 200.0 * n100 + 250.0 * n50;
     let least_combo_bonus = full_combo_bonus
         - 300.0 * missing_combo * beatmap_max_combo * multiplier
         - missing_hit_value * max_combo * multiplier
@@ -91,6 +93,7 @@ const DOUBLE_TIME: u32 = 1 << 6;
 const HALF_TIME: u32 = 1 << 8;
 const FLASHLIGHT: u32 = 1 << 10;
 const SPUN_OUT: u32 = 1 << 12;
+pub const SCORE_V2: u32 = 1 << 29;
 
 /// Nightcore plays have the double time mod as well.
 fn clock_rate(mods: u32) -> f64 {
@@ -198,6 +201,40 @@ mod tests {
         let real = score_of_300s(10_000, 5);
         assert_eq!(answers(12_000, 10_000, 5, real), [real]);
         assert!(answers(12_000, 10_000, 5, -1_000_000_000).is_empty());
+    }
+
+    #[test]
+    fn score_v2_plays_keep_their_score() {
+        let beatmap = circles(12_000);
+        let possible = |mods| {
+            let difficulty = vanilla_performance::difficulty(&beatmap, 0, mods).unwrap();
+            let play = vanilla_performance::Play {
+                mods,
+                max_combo: 12_000,
+                misses: 0,
+                result: vanilla_performance::PlayResult::HitCounts {
+                    n300: 11_760,
+                    n100: 240,
+                    n50: 0,
+                    n_geki: 0,
+                    n_katu: 0,
+                    total_score: 950_000,
+                },
+            };
+            play.possible_total_scores(&beatmap, &difficulty)
+        };
+
+        assert_eq!(possible(SCORE_V2), None);
+        // The same number can only have wrapped without it
+        assert!(possible(HDHRDTFL).is_some_and(|scores| !scores.contains(&950_000)));
+    }
+
+    #[test]
+    fn numbers_osu_never_sends_are_handled() {
+        for sent in [i64::MIN, i64::MAX] {
+            assert!(answers(1000, 1000, 1000, sent).is_empty());
+            assert!(answers(1000, u32::MAX, u32::MAX, sent).len() < 1000);
+        }
     }
 
     #[test]

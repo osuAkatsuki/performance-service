@@ -2,7 +2,7 @@
 
 use anyhow::anyhow;
 
-use crate::usecases::total_score::{possible_total_scores, Hits};
+use crate::usecases::total_score::{possible_total_scores, Hits, SCORE_V2};
 use vanilla_pp::any::{DifficultyAttributes, PerformanceAttributes};
 use vanilla_pp::model::mode::GameMode;
 use vanilla_pp::{Beatmap, Difficulty};
@@ -32,7 +32,7 @@ pub struct Play {
 }
 
 impl Play {
-    /// See `total_score::possible_total_scores`. None for the other modes, and without hit counts.
+    /// See `total_score::possible_total_scores`. None for the other modes, with ScoreV2, and without hit counts.
     pub fn possible_total_scores(
         &self,
         beatmap: &Beatmap,
@@ -41,6 +41,9 @@ impl Play {
         let DifficultyAttributes::Osu(difficulty) = difficulty else {
             return None;
         };
+        if self.mods & SCORE_V2 != 0 {
+            return None;
+        }
         let PlayResult::HitCounts {
             n300,
             n100,
