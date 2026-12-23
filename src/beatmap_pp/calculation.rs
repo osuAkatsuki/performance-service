@@ -6,7 +6,7 @@ use std::ops::DerefMut;
 use std::sync::Arc;
 
 use anyhow::Context as _;
-use futures::{StreamExt, TryStreamExt};
+use futures::StreamExt;
 use reqwest::StatusCode;
 use sqlx::{Connection, QueryBuilder};
 
@@ -24,6 +24,8 @@ const ACCURACY: f32 = 98.0;
 /// With a run every 10 minutes, all 320,000 take most of a day, on a small part of one core.
 const MAX_BEATMAPS_PER_RUN: i32 = 3000;
 const CONCURRENT_BEATMAPS: usize = 4;
+/// With this many files that couldn't be fetched, something is down, and the next run goes on.
+const MAX_FAILURES_PER_RUN: usize = 20;
 /// A file that's missing may turn up, but most are of beatmaps that osu! no longer has.
 const DAYS_UNTIL_FILE_IS_TRIED_AGAIN: i32 = 30;
 
@@ -73,7 +75,21 @@ pub async fn calculate_outdated(ctx: &Arc<Context>) -> anyhow::Result<()> {
         .map(|beatmap| calculate(beatmap, ctx.clone()))
         .buffer_unordered(CONCURRENT_BEATMAPS);
     let (mut calculated, mut without_file) = (0, 0);
-    while let Some(calculation) = calculations.try_next().await? {
+    let mut failures = 0;
+    while let Some(calculation) = calculations.next().await {
+        let calculation = match calculation {
+            Ok(calculation) => calculation,
+            // It stays outdated, so the next run tries it again.
+            Err(e) => {
+                failures += 1;
+                anyhow::ensure!(
+                    failures < MAX_FAILURES_PER_RUN,
+                    "gave up after {failures} failures, the last one: {e:#}"
+                );
+                log::warn!(error = format!("{e:#}"); "Couldn't fetch a beatmap to calculate its pp");
+                continue;
+            }
+        };
         store(&calculation, ctx).await.with_context(|| {
             let beatmap_id = calculation.beatmap.beatmap_id;
             format!("couldn't store the pp of beatmap {beatmap_id}")
@@ -81,7 +97,7 @@ pub async fn calculate_outdated(ctx: &Arc<Context>) -> anyhow::Result<()> {
         calculated += 1;
         without_file += i32::from(!calculation.has_file);
     }
-    log::info!(beatmaps = calculated, without_file = without_file; "Calculated the pp of beatmaps");
+    log::info!(beatmaps = calculated, without_file = without_file, failures = failures; "Calculated the pp of beatmaps");
     Ok(())
 }
 
@@ -130,8 +146,8 @@ async fn calculate(beatmap: Beatmap, ctx: Arc<Context>) -> anyhow::Result<Calcul
     })
 }
 
-/// The beatmap's file, or None if beatmaps-service doesn't have this version of it. Anything else
-/// ends the run, because it says nothing about the file.
+/// The beatmap's file, or None if beatmaps-service doesn't have this version of it. Anything else is
+/// an error, because it says nothing about the file.
 async fn osu_file(beatmap: &Beatmap, ctx: &Arc<Context>) -> anyhow::Result<Option<Vec<u8>>> {
     match fetch_beatmap_osu_file(beatmap.beatmap_id, ctx.clone()).await {
         Ok(file) if format!("{:x}", md5::compute(&file)) == beatmap.beatmap_md5 => Ok(Some(file)),
