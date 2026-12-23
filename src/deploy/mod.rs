@@ -3,6 +3,7 @@
 //! scores changed. It runs while players keep submitting scores.
 
 pub(crate) mod beatmap;
+pub(crate) mod leaderboards;
 mod osu_files;
 pub(crate) mod players;
 pub(crate) mod rules;
@@ -77,8 +78,8 @@ impl Scope {
         self.mode + 4 * self.rx
     }
 
-    /// The Redis leaderboard of the scope, after `ripple:`
-    pub fn redis_board(self) -> String {
+    /// The Redis key of the scope's global leaderboard
+    pub fn leaderboard(self) -> String {
         let board = match self.rx {
             0 => "leaderboard",
             1 => "relaxboard",
@@ -90,7 +91,12 @@ impl Scope {
             2 => "ctb",
             _ => "mania",
         };
-        format!("{board}:{mode}")
+        format!("ripple:{board}:{mode}")
+    }
+
+    /// The Redis key of a country's leaderboard. Players of an unknown country have none.
+    pub fn country_leaderboard(self, country: &str) -> Option<String> {
+        (country != "XX").then(|| format!("{}:{}", self.leaderboard(), country.to_lowercase()))
     }
 }
 

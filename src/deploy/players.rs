@@ -4,9 +4,7 @@
 use std::ops::DerefMut;
 use std::sync::Arc;
 
-use redis::aio::MultiplexedConnection;
-use redis::{AsyncCommands, RedisResult, SortedSetAddOptions};
-
+use super::leaderboards;
 use super::rules::{self, GradeCounts, Hits};
 use super::shared_redis::SharedRedis;
 use super::{RecalculationRun, Scope};
@@ -97,7 +95,7 @@ pub async fn recalculate_total_pp(
     if scope.is_mania() {
         rebuild_mania_key_stats(user_id, ctx.clone()).await?;
     }
-    update_leaderboards(user_id, scope, total_pp, ctx, redis).await
+    leaderboards::update_player(user_id, scope, &ctx, redis).await
 }
 
 /// A player's best score on a ranked beatmap.
@@ -204,11 +202,10 @@ pub async fn rebuild_stats(
     if scope.is_mania() {
         rebuild_mania_key_stats(user_id, ctx.clone()).await?;
     }
-    update_leaderboards(user_id, scope, new.pp, ctx, redis).await
+    leaderboards::update_player(user_id, scope, &ctx, redis).await
 }
 
-/// Whether the player's stored stats differ from what their best scores add up to. Their places on
-/// the leaderboards aren't compared.
+/// Whether the player's stored stats differ from what their best scores add up to.
 pub async fn stats_are_wrong(user_id: i32, scope: Scope, ctx: &Context) -> anyhow::Result<bool> {
     let Some(stored) = stored_stats(user_id, scope, ctx).await? else {
         return Ok(false);
@@ -435,105 +432,6 @@ async fn top_plays(
     let ranked_scores = (scores.len() as i64).min(rules::BONUS_PP_RANKED_SCORES_LIMIT);
     scores.truncate(100);
     Ok((scores, ranked_scores))
-}
-
-/// Where a player belongs on the Redis leaderboards.
-enum Listing {
-    /// Public players who set a ranked score in the last 60 days are listed
-    Listed { country: String },
-    /// Other public players move to where their pp puts them if they are listed, and otherwise
-    /// stay off
-    KeptIfListed { country: String },
-    /// Restricted players, and players without a ranked score, are on none. The country of a
-    /// deleted player is unknown.
-    Removed { country: Option<String> },
-}
-
-async fn update_leaderboards(
-    user_id: i32,
-    scope: Scope,
-    total_pp: u32,
-    ctx: Arc<Context>,
-    redis: &SharedRedis,
-) -> anyhow::Result<()> {
-    let user: Option<(String, i32)> =
-        sqlx::query_as("SELECT country, privileges FROM users WHERE id = ?")
-            .bind(user_id)
-            .fetch_optional(ctx.database.get().await?.deref_mut())
-            .await?;
-
-    let last_score_time: Option<i32> = sqlx::query_scalar(&format!(
-        "SELECT MAX(s.time) FROM {} s INNER JOIN beatmaps b USING(beatmap_md5)
-        WHERE s.userid = ? AND s.completed = 3 AND b.ranked IN (2, 3) AND s.play_mode = ?",
-        scope.scores_table()
-    ))
-    .bind(user_id)
-    .bind(scope.mode)
-    .fetch_one(ctx.database.get().await?.deref_mut())
-    .await?;
-
-    let now = i64::from(super::unix_time()?);
-    let active = last_score_time.is_some_and(|time| now - i64::from(time) < 60 * 24 * 60 * 60);
-
-    let listing = match (user, last_score_time) {
-        (Some((country, privileges)), Some(_)) if privileges & 1 != 0 => match active {
-            true => Listing::Listed { country },
-            false => Listing::KeptIfListed { country },
-        },
-        (user, _) => Listing::Removed {
-            country: user.map(|(country, _)| country),
-        },
-    };
-    let mut connection = redis.connection().await?;
-    let written = write_leaderboards(user_id, scope, total_pp, listing, &mut connection).await;
-    if written.is_err() {
-        redis.discard_connection();
-    }
-
-    Ok(written?)
-}
-
-/// Updates the player's place on the leaderboards, and tells bancho to reload their stats.
-async fn write_leaderboards(
-    user_id: i32,
-    scope: Scope,
-    total_pp: u32,
-    listing: Listing,
-    redis: &mut MultiplexedConnection,
-) -> RedisResult<()> {
-    let board = format!("ripple:{}", scope.redis_board());
-    // score-service keeps players of an unknown country off the country leaderboards
-    let country_board =
-        |country: &str| (country != "XX").then(|| format!("{board}:{}", country.to_lowercase()));
-    match listing {
-        Listing::Listed { country } => {
-            let _: () = redis.zadd(&board, user_id.to_string(), total_pp).await?;
-            if let Some(country_board) = country_board(&country) {
-                let _: () = redis
-                    .zadd(country_board, user_id.to_string(), total_pp)
-                    .await?;
-            }
-        }
-        Listing::KeptIfListed { country } => {
-            let if_listed = SortedSetAddOptions::update_only(None);
-            let _: () = redis
-                .zadd_options(&board, user_id.to_string(), total_pp, &if_listed)
-                .await?;
-            if let Some(country_board) = country_board(&country) {
-                let _: () = redis
-                    .zadd_options(country_board, user_id.to_string(), total_pp, &if_listed)
-                    .await?;
-            }
-        }
-        Listing::Removed { country } => {
-            let _: () = redis.zrem(&board, user_id.to_string()).await?;
-            if let Some(country_board) = country.as_deref().and_then(country_board) {
-                let _: () = redis.zrem(country_board, user_id.to_string()).await?;
-            }
-        }
-    }
-
-    redis.publish("peppy:update_cached_stats", user_id).await
 }
 
 #[cfg(test)]

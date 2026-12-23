@@ -5,8 +5,8 @@
 //! made while nothing was checking. Services only have to ask for repairs of players whose scores
 //! they changed, which leaves nothing to compare.
 //!
-//! One check knows of no change: it goes through all players, a few at a time, for anything that
-//! went wrong without the others noticing.
+//! Two checks know of no change. One goes through all players, a few at a time, for anything that
+//! went wrong without the others noticing. The other corrects the leaderboards itself.
 
 mod id_set;
 mod seen_ids;
@@ -22,7 +22,8 @@ use self::seen_ids::SeenIds;
 use super::queue::RepairQueue;
 use super::{outdated_beatmaps, RepairJob};
 use crate::context::Context;
-use crate::deploy::{players, Scope};
+use crate::deploy::shared_redis::SharedRedis;
+use crate::deploy::{leaderboards, players, Scope};
 use crate::periodic::repeat;
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
@@ -60,6 +61,9 @@ pub async fn watch(ctx: Arc<Context>) {
         }),
         repeat("removed beatmaps", seconds(600), CHECK_TIMEOUT, || {
             check_removed(&ctx)
+        }),
+        repeat("leaderboards", seconds(5 * 60), CHECK_TIMEOUT, || {
+            check_leaderboards(&ctx)
         }),
         repeat("all players", seconds(60), PLAYERS_CHECK_TIMEOUT, || {
             check_next_players(&ctx)
@@ -174,6 +178,15 @@ async fn check_removed(ctx: &Context) -> anyhow::Result<()> {
     .fetch_all(ctx.database.get().await?.deref_mut())
     .await?;
     queue(ctx, "removed beatmap", beatmap_jobs(removed)).await
+}
+
+/// Players who haven't gained pp for too long, or changed country.
+async fn check_leaderboards(ctx: &Context) -> anyhow::Result<()> {
+    let redis = SharedRedis::new(ctx.redis.clone());
+    for scope in Scope::ALL {
+        leaderboards::correct(scope, ctx, &redis).await?;
+    }
+    Ok(())
 }
 
 /// The next few of all players.
