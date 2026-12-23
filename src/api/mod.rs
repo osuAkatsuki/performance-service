@@ -7,7 +7,7 @@ use tower_http::trace::TraceLayer;
 use crate::context::Context;
 
 mod error;
-mod routes;
+pub mod routes;
 
 fn api_router() -> Router {
     routes::calculate::router()

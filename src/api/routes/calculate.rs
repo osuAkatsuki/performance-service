@@ -3,7 +3,7 @@ use crate::usecases::vanilla_performance::{self, Play, PlayResult};
 use crate::{api::error::AppResult, context::Context};
 use akatsuki_pp_rs::model::mode::GameMode;
 use akatsuki_pp_rs::{any::PerformanceAttributes, Beatmap};
-use anyhow::anyhow;
+use anyhow::{anyhow, Context as _};
 use axum::response::IntoResponse;
 use axum::{extract::Extension, routing::post, Json, Router};
 use reqwest::StatusCode;
@@ -51,7 +51,15 @@ async fn calculate_relax_pp(
 ) -> anyhow::Result<CalculateResponse> {
     let beatmap_bytes =
         usecases::beatmaps::fetch_beatmap_osu_file(request.beatmap_id, context).await?;
-    let beatmap = Beatmap::from_bytes(&beatmap_bytes)?;
+
+    relax_response(&beatmap_bytes, request)
+}
+
+fn relax_response(
+    beatmap_bytes: &[u8],
+    request: &CalculateRequest,
+) -> anyhow::Result<CalculateResponse> {
+    let beatmap = Beatmap::from_bytes(beatmap_bytes)?;
 
     let mut calculate = akatsuki_pp_rs::osu_2019::OsuPP::from_map(&beatmap)
         .mods(request.mods as u32)
@@ -96,7 +104,15 @@ async fn calculate_rosu_pp(
 ) -> anyhow::Result<CalculateResponse> {
     let beatmap_bytes =
         usecases::beatmaps::fetch_beatmap_osu_file(request.beatmap_id, context).await?;
-    let beatmap = Beatmap::from_bytes(&beatmap_bytes)?;
+
+    relax_or_autopilot_response(&beatmap_bytes, request)
+}
+
+fn relax_or_autopilot_response(
+    beatmap_bytes: &[u8],
+    request: &CalculateRequest,
+) -> anyhow::Result<CalculateResponse> {
+    let beatmap = Beatmap::from_bytes(beatmap_bytes)?;
 
     let mut calculate = beatmap
         .performance()
@@ -240,8 +256,8 @@ impl CalculateRequest {
     }
 }
 
-const RX: i32 = 1 << 7;
-const AP: i32 = 1 << 13;
+pub const RX: i32 = 1 << 7;
+pub const AP: i32 = 1 << 13;
 
 #[derive(Debug, PartialEq)]
 enum Calculator {
@@ -260,6 +276,38 @@ fn calculator(mode: i32, mods: i32) -> Calculator {
         Calculator::RelaxOrAutopilot
     } else {
         Calculator::Vanilla
+    }
+}
+
+/// What a play without misses gives. The calculators limit the combo to the beatmap's.
+pub fn full_combo(
+    beatmap_bytes: &[u8],
+    mode: i32,
+    mods: i32,
+    accuracy: f32,
+) -> anyhow::Result<CalculateResponse> {
+    let request = CalculateRequest {
+        beatmap_id: 0,
+        beatmap_md5: String::new(),
+        mode,
+        mods,
+        max_combo: i32::MAX,
+        accuracy: Some(accuracy),
+        count_300: None,
+        count_100: None,
+        count_50: None,
+        count_geki: None,
+        count_katu: None,
+        miss_count: 0,
+        total_score: None,
+    };
+    match calculator(mode, mods) {
+        Calculator::Vanilla => {
+            let play = request.vanilla_play().context("the play has no result")?;
+            vanilla_response(beatmap_bytes, mode, &play)
+        }
+        Calculator::StandardRelax => relax_response(beatmap_bytes, &request),
+        Calculator::RelaxOrAutopilot => relax_or_autopilot_response(beatmap_bytes, &request),
     }
 }
 

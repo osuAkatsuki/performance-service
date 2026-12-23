@@ -9,6 +9,7 @@ use rkyv::Deserialize;
 use tokio_stream::StreamExt;
 
 use crate::{
+    beatmap_pp,
     context::Context,
     models::{
         queue::QueueRequest,
@@ -604,10 +605,12 @@ pub async fn serve(context: Context) -> anyhow::Result<()> {
     // Tasks of their own, because calculating a rework blocks the task it runs in
     let mut reworks = tokio::spawn(recalculate_reworks(context.clone()));
     let mut repairs = tokio::spawn(repairs::serve(context.clone()));
-    let mut changes = tokio::spawn(repairs::watch_for_changes(context));
+    let mut changes = tokio::spawn(repairs::watch_for_changes(context.clone()));
+    let mut beatmap_pp = tokio::spawn(beatmap_pp::keep_up_to_date(context));
     tokio::select! {
         result = &mut reworks => result?,
         result = &mut repairs => result?,
         result = &mut changes => Ok(result?),
+        result = &mut beatmap_pp => Ok(result?),
     }
 }

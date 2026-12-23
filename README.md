@@ -10,7 +10,7 @@ The service runs different components based on the `APP_COMPONENT` environment v
 |-----------|-------------|
 | `api` | REST API server for PP calculation (default, port 8665) |
 | `deploy` | Production PP recalculation tool |
-| `processor` | AMQP consumer for the rework recalculation and [repair](#repairs) queues |
+| `processor` | AMQP consumer for the rework recalculation and [repair](#repairs) queues, and keeps the [pp of beatmaps](#pp-of-beatmaps) up to date |
 | `mass_recalc` | CLI to queue all users for rework recalculation |
 | `individual_recalc` | CLI to queue a single user for rework recalculation |
 
@@ -118,6 +118,17 @@ The queue holds these jobs, as JSON:
 Player jobs go ahead of the others. A job reads the data as it is when it runs, so queueing one twice, or for a change that was undone, does no harm.
 
 A job that fails three times moves to the queue `repairs_error`, with the error in the processor's log.
+
+## PP of beatmaps
+
+For the website's beatmap search, the `processor` component keeps `beatmap_pp` up to date: what a play without misses and with 98% accuracy gives on each ranked and approved beatmap, for each playstyle and with no mods, HR, DT and HDDT. Loved beatmaps only have their stars. The table is defined in [mysql-database](https://github.com/osuAkatsuki/mysql-database).
+
+| What | When |
+|------|------|
+| Beatmaps that are new, were updated, or became ranked or loved | Every 10 minutes, 3,000 at most, and the most played ones first |
+| All beatmaps, after a formula changed | The same way, which takes most of a day. Count up `FORMULA_VERSION` in `src/beatmap_pp/calculation.rs` with the change; a test fails until then |
+| Beatmaps whose `.osu` file is missing | Again after 30 days |
+| How many players farm each beatmap, and with which mods | Every 3 hours, from the 50 best plays of up to 1,000 active players in each mode |
 
 ## Rework Recalculation
 

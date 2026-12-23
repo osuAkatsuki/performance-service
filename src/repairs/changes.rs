@@ -12,7 +12,6 @@ mod id_set;
 mod seen_ids;
 mod zero_pp;
 
-use std::future::Future;
 use std::ops::DerefMut;
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,6 +23,7 @@ use super::queue::RepairQueue;
 use super::{outdated_beatmaps, RepairJob};
 use crate::context::Context;
 use crate::deploy::{players, Scope};
+use crate::periodic::repeat;
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
 /// For the checks that read a lot: the player with the most scores takes almost a minute alone
@@ -69,23 +69,6 @@ pub async fn watch(ctx: Arc<Context>) {
             || { zero_pp::retry(&ctx) }
         ),
     );
-}
-
-async fn repeat<F>(what: &str, interval: Duration, timeout: Duration, mut check: impl FnMut() -> F)
-where
-    F: Future<Output = anyhow::Result<()>>,
-{
-    let mut interval = tokio::time::interval(interval);
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        interval.tick().await;
-        let failure = match tokio::time::timeout(timeout, check()).await {
-            Ok(Ok(())) => continue,
-            Ok(Err(e)) => format!("{e:#}"),
-            Err(_) => format!("still running after {timeout:?}"),
-        };
-        log::error!(what = what, error = failure; "Failed to check for changes to repair");
-    }
 }
 
 /// Players whose restriction started or ended.
