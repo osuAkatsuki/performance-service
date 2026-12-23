@@ -247,22 +247,6 @@ pub enum Grade {
     D,
 }
 
-impl Grade {
-    /// The `user_stats` column that counts this grade.
-    pub fn column(self) -> &'static str {
-        match self {
-            Grade::XH => "xh_count",
-            Grade::X => "x_count",
-            Grade::SH => "sh_count",
-            Grade::S => "s_count",
-            Grade::A => "a_count",
-            Grade::B => "b_count",
-            Grade::C => "c_count",
-            Grade::D => "d_count",
-        }
-    }
-}
-
 /// Bonus pp grows by less than 0.0001 in total past this many ranked scores, so score-service
 /// stops counting there.
 pub const BONUS_PP_RANKED_SCORES_LIMIT: i64 = 3500;

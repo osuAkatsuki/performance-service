@@ -22,7 +22,7 @@ use futures::StreamExt;
 use tokio::sync::Mutex;
 
 use crate::context::Context;
-use beatmap::{BeatmapOutcome, Change, FirstPlace, FirstPlaceChange, StatsChange};
+use beatmap::{BeatmapOutcome, Change, FirstPlace, FirstPlaceChange};
 use osu_files::OsuFiles;
 use shared_redis::SharedRedis;
 
@@ -37,8 +37,7 @@ pub(crate) const MAX_CATCH_UP_PASSES: usize = 5;
 pub(crate) const RACE_MARGIN_SECONDS: i32 = 30;
 const PROGRESS_LOG_INTERVAL: usize = 1000;
 /// A beatmap whose transaction MySQL rolls back to break a deadlock is recalculated again, up to
-/// this many times in all. Beatmaps lock the `user_stats` rows of the players they share in the
-/// same order, so only a submission can be the other side.
+/// this many times in all. The other side can only be a submission or a repair.
 const MAX_ATTEMPTS: usize = 3;
 
 /// A game mode with relax, autopilot or neither: a scores table and its stats.
@@ -217,7 +216,10 @@ impl PpCaps {
 
 const FLASHLIGHT: i32 = 1 << 10;
 
-pub(crate) async fn load_pp_caps(scopes: &[Scope], ctx: Arc<Context>) -> anyhow::Result<HashMap<i32, PpCaps>> {
+pub(crate) async fn load_pp_caps(
+    scopes: &[Scope],
+    ctx: Arc<Context>,
+) -> anyhow::Result<HashMap<i32, PpCaps>> {
     let caps: Vec<PpCaps> = sqlx::query_as(
         "SELECT CAST(gamemode AS SIGNED) AS gamemode, CAST(pp AS SIGNED) AS pp,
             CAST(relax_pp AS SIGNED) AS relax_pp, CAST(autopilot_pp AS SIGNED) AS autopilot_pp,
@@ -260,7 +262,6 @@ impl ChangeLog {
         beatmap_md5: &str,
         pp_changes: &[Change<f32>],
         status_changes: &[Change<i32>],
-        stats_changes: &[StatsChange],
         first_place_change: Option<&FirstPlaceChange>,
     ) -> anyhow::Result<()> {
         let table = scope.scores_table();
@@ -273,17 +274,6 @@ impl ChangeLog {
         }
         for Change { score_id, old, new } in status_changes {
             writeln!(lines, "completed\t{table}\t{score_id}\t{old}\t{new}")?;
-        }
-        for change in stats_changes {
-            writeln!(
-                lines,
-                "stats\t{}\t{}\t{}\t{}\t{}",
-                scope.stats_mode(),
-                change.user_id,
-                change.ranked_score,
-                change.old_grade.map_or("-", |grade| grade.column()),
-                change.new_grade.column(),
-            )?;
         }
         if let Some(change) = first_place_change {
             let holder = |first_place: Option<FirstPlace>| match first_place {
@@ -457,8 +447,6 @@ struct ScopeTotals {
     recalculated_scores: usize,
     changed_pp: usize,
     changed_statuses: usize,
-    moved_bests: usize,
-    inconsistent_bests: usize,
     changed_first_places: usize,
     first_place_conflicts: usize,
     scores_reaching_cap: usize,
@@ -473,8 +461,6 @@ impl ScopeTotals {
         self.recalculated_scores += outcome.recalculated_scores;
         self.changed_pp += outcome.changed_pp;
         self.changed_statuses += outcome.changed_statuses;
-        self.moved_bests += outcome.moved_bests;
-        self.inconsistent_bests += outcome.inconsistent_bests;
         self.changed_first_places += usize::from(outcome.changed_first_place);
         self.first_place_conflicts += usize::from(outcome.first_place_conflict);
         self.scores_reaching_cap += outcome.scores_reaching_cap;
@@ -677,7 +663,6 @@ async fn recalculate_beatmaps(
                         recalculated_scores = outcome.recalculated_scores,
                         changed_pp = outcome.changed_pp,
                         changed_statuses = outcome.changed_statuses,
-                        moved_bests = outcome.moved_bests,
                         changed_first_place = outcome.changed_first_place,
                         dry_run = run.dry_run;
                         "Recalculated beatmap",
@@ -735,7 +720,13 @@ async fn recalculate_players(
             let (ctx, redis, run) = (ctx.clone(), redis.clone(), run.clone());
             async move {
                 let result = tokio::spawn(async move {
-                    players::recalculate_total_pp(user_id, scope, ctx, &redis, &run).await
+                    match run.dry_run {
+                        true => players::log_planned_stats(user_id, scope, &ctx, &run).await,
+                        false => {
+                            players::rebuild_stats_past_submissions(user_id, scope, &ctx, &redis)
+                                .await
+                        }
+                    }
                 })
                 .await;
                 (user_id, result)
@@ -788,6 +779,8 @@ pub async fn serve(context: Context) -> anyhow::Result<()> {
 
     if run.dry_run {
         log::info!("Dry run started; score, status, stats, first place, leaderboard, and cache writes will be logged but not performed");
+    } else if !deploy_args.total_pp {
+        log::warn!("Player stats will go out of date: this run changes scores without DEPLOY_TOTAL_PP. Run it with DEPLOY_TOTAL_PP_ONLY afterwards");
     }
 
     let mut failed_beatmaps = 0;
@@ -865,8 +858,6 @@ pub async fn serve(context: Context) -> anyhow::Result<()> {
                 recalculated_scores = totals.recalculated_scores,
                 changed_pp = totals.changed_pp,
                 changed_statuses = totals.changed_statuses,
-                moved_bests = totals.moved_bests,
-                inconsistent_bests = totals.inconsistent_bests,
                 changed_first_places = totals.changed_first_places,
                 first_place_conflicts = totals.first_place_conflicts,
                 scores_reaching_cap = totals.scores_reaching_cap,
@@ -998,7 +989,7 @@ struct DeployFilters {
     map_filter: Option<Vec<i32>>,
     pp_zero: bool,
     after_time: Option<i32>,
-    /// No score gets new pp: the run only chooses bests, ranked score, grades and first places
+    /// No score gets new pp: the run only chooses bests and first places
     /// again, from the stored pp
     keep_pp: bool,
 }
@@ -1263,7 +1254,7 @@ fn deploy_args_from_env() -> anyhow::Result<DeployArgs> {
             .map(|s| s.parse::<i32>().expect("failed to parse relax bits"))
             .collect::<Vec<_>>(),
         total_pp_only,
-        total_pp: total_pp_str.to_lowercase().trim() == "1",
+        total_pp: total_pp_only || total_pp_str.to_lowercase().trim() == "1",
         preview,
         dry_run,
         options,
@@ -1448,7 +1439,7 @@ fn deploy_args_from_input() -> anyhow::Result<DeployArgs> {
         modes,
         relax_bits,
         total_pp_only: total_only,
-        total_pp: total,
+        total_pp: total_only || total,
         preview: false,
         dry_run: false,
         options: RunOptions::from_env()?,

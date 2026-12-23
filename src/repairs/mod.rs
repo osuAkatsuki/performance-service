@@ -68,7 +68,8 @@ impl Repairer {
                     rx: *rx,
                 };
                 anyhow::ensure!(Scope::ALL.contains(&scope), "there is no {scope:?}");
-                self.repair_stats(*user_id, scope).await
+                players::rebuild_stats_past_submissions(*user_id, scope, &self.ctx, &self.redis)
+                    .await
             }
         }
     }
@@ -133,7 +134,7 @@ impl Repairer {
             }
             players::rebuild_stats(user_id, scope, self.ctx.clone(), &self.redis).await?;
 
-            if !self.waited_for_submissions(user_id, scope, started).await? {
+            if !players::waited_for_submissions(user_id, scope, started, &self.ctx).await? {
                 return Ok(true);
             }
         }
@@ -181,40 +182,6 @@ impl Repairer {
             }
         }
         anyhow::bail!("scores kept arriving on {beatmap_md5} in {scope:?} while it was repaired")
-    }
-
-    /// Rebuilds again while a submission may have raced the last rebuild.
-    async fn repair_stats(&self, user_id: i32, scope: Scope) -> anyhow::Result<()> {
-        for _ in 0..MAX_CATCH_UP_PASSES {
-            let started = unix_time()?;
-            players::rebuild_stats(user_id, scope, self.ctx.clone(), &self.redis).await?;
-            if !self.waited_for_submissions(user_id, scope, started).await? {
-                return Ok(());
-            }
-        }
-        anyhow::bail!("player {user_id} kept submitting scores in {scope:?} during their rebuild")
-    }
-
-    /// If a submission of the player may have raced what was read since `started`, waits until all
-    /// it writes is written, and returns true.
-    async fn waited_for_submissions(
-        &self,
-        user_id: i32,
-        scope: Scope,
-        started: i32,
-    ) -> anyhow::Result<bool> {
-        let newest = outdated_beatmaps::newest_pass_of_player(
-            user_id,
-            scope,
-            started - RACE_MARGIN_SECONDS,
-            self.ctx.clone(),
-        )
-        .await?;
-        let Some(time) = newest else {
-            return Ok(false);
-        };
-        wait_out_race_margin(time).await?;
-        Ok(true)
     }
 
     async fn queue_stats(&self, user_ids: &[i32], scope: Scope) -> anyhow::Result<()> {
