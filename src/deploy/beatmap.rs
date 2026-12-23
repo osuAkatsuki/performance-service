@@ -901,6 +901,17 @@ mod tests {
     }
 
     #[test]
+    fn a_score_over_the_32_bit_limit_takes_the_first_place() {
+        let scores = [
+            score(1, 10, 100.0, 2_100_000_000, 3),
+            score(2, 20, 100.0, 5_000_000_000, 3),
+        ];
+        let plan = plan(VANILLA_STANDARD, RANKED, &scores, &HashMap::new());
+
+        assert_eq!(plan.first_place.map(|holder| holder.score_id), Some(2));
+    }
+
+    #[test]
     fn a_leaderboard_without_passed_scores_loses_its_first_place() {
         let plan = plan(VANILLA_STANDARD, RANKED, &[], &HashMap::new());
 
