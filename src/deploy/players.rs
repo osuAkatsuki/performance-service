@@ -151,14 +151,18 @@ impl BestScoreStats {
 
     /// Whether they are the same, except for how score-service rounds the accuracy.
     fn matches(&self, other: &Self) -> bool {
-        const ACCURACY_TOLERANCE: f64 = 0.01;
-        let same_accuracy = (self.avg_accuracy - other.avg_accuracy).abs() < ACCURACY_TOLERANCE;
-        same_accuracy
+        is_same_accuracy(self.avg_accuracy, other.avg_accuracy)
             && Self {
                 avg_accuracy: other.avg_accuracy,
                 ..*self
             } == *other
     }
+}
+
+/// Whether two accuracies in percent only differ by how score-service rounds them.
+fn is_same_accuracy(a: f64, b: f64) -> bool {
+    const TOLERANCE: f64 = 0.01;
+    (a - b).abs() < TOLERANCE
 }
 
 /// Rebuilds a player's pp, accuracy, ranked score and grade counts from their best scores, and
@@ -203,13 +207,16 @@ pub async fn rebuild_stats(
     update_leaderboards(user_id, scope, new.pp, ctx, redis).await
 }
 
-/// Whether the player's stored stats differ from what their best scores add up to. Their 4K and 7K
-/// stats and their places on the leaderboards aren't compared.
+/// Whether the player's stored stats differ from what their best scores add up to. Their places on
+/// the leaderboards aren't compared.
 pub async fn stats_are_wrong(user_id: i32, scope: Scope, ctx: &Context) -> anyhow::Result<bool> {
     let Some(stored) = stored_stats(user_id, scope, ctx).await? else {
         return Ok(false);
     };
-    Ok(!stored.matches(&stats_from_bests(user_id, scope, ctx).await?))
+    if !stored.matches(&stats_from_bests(user_id, scope, ctx).await?) {
+        return Ok(true);
+    }
+    Ok(scope.is_mania() && mania_key_stats_are_wrong(user_id, ctx).await?)
 }
 
 async fn stored_stats(
@@ -292,10 +299,38 @@ impl ManiaKeyStats {
     }
 }
 
-/// Rebuilds a player's 4K and 7K pp and accuracy from their best scores. Beatmaps of other modes
-/// have no key count, so they count towards neither.
-async fn rebuild_mania_key_stats(user_id: i32, ctx: Arc<Context>) -> anyhow::Result<()> {
-    let bests: Vec<ManiaBest> = sqlx::query_as(&format!(
+#[derive(sqlx::FromRow)]
+struct StoredManiaKeyStats {
+    key_count: u8,
+    pp: u32,
+    avg_accuracy: f64,
+}
+
+async fn mania_key_stats_are_wrong(user_id: i32, ctx: &Context) -> anyhow::Result<bool> {
+    let stored: Vec<StoredManiaKeyStats> = sqlx::query_as(
+        "SELECT key_count, pp, avg_accuracy FROM user_mania_key_stats WHERE user_id = ?",
+    )
+    .bind(user_id)
+    .fetch_all(ctx.database.get().await?.deref_mut())
+    .await?;
+    let bests = mania_bests(user_id, ctx).await?;
+
+    Ok(RANKED_KEY_COUNTS.into_iter().any(|key_count| {
+        let stored = stored.iter().find(|stats| stats.key_count == key_count);
+        match (stored, ManiaKeyStats::new(&bests, key_count)) {
+            (None, None) => false,
+            (Some(stored), Some(new)) => {
+                stored.pp != new.pp || !is_same_accuracy(stored.avg_accuracy, new.accuracy)
+            }
+            (Some(_), None) | (None, Some(_)) => true,
+        }
+    }))
+}
+
+/// The player's best scores on ranked mania beatmaps, the most pp first. Beatmaps of other modes
+/// have no key count, so they are left out.
+async fn mania_bests(user_id: i32, ctx: &Context) -> anyhow::Result<Vec<ManiaBest>> {
+    let bests = sqlx::query_as(&format!(
         "SELECT {SCORE_COLUMNS}, b.key_count, s.time FROM scores s
         INNER JOIN beatmaps b USING(beatmap_md5)
         WHERE s.userid = ? AND s.play_mode = 3 AND s.completed = 3 AND b.ranked IN (2, 3)
@@ -305,7 +340,12 @@ async fn rebuild_mania_key_stats(user_id: i32, ctx: Arc<Context>) -> anyhow::Res
     .bind(user_id)
     .fetch_all(ctx.database.get().await?.deref_mut())
     .await?;
+    Ok(bests)
+}
 
+/// Rebuilds a player's 4K and 7K pp and accuracy from their best scores.
+async fn rebuild_mania_key_stats(user_id: i32, ctx: Arc<Context>) -> anyhow::Result<()> {
+    let bests = mania_bests(user_id, &ctx).await?;
     for key_count in RANKED_KEY_COUNTS {
         let Some(stats) = ManiaKeyStats::new(&bests, key_count) else {
             sqlx::query("DELETE FROM user_mania_key_stats WHERE user_id = ? AND key_count = ?")

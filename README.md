@@ -99,7 +99,7 @@ The `processor` component runs repairs one at a time from the durable RabbitMQ q
 | A play from the last 7 days got 0 pp because it couldn't be calculated | Calculates the plays with 0 pp on that beatmap again | 6 hours |
 | Anything else | A player's bests, first places or stats don't match their scores | week, a few players each minute |
 
-The last one is a safety net. When it finds something, the log says `Queueing a repair` with the cause `check of all players`, and something is changing scores or stats without a repair. It doesn't compare 4K and 7K stats or the leaderboards in Redis.
+The last one is a safety net. When it finds something, the log says `Queueing a repair` with the cause `check of all players`, and something is changing scores or stats without a repair. It doesn't compare the leaderboards in Redis.
 
 To ask for a player's repair, add their id to a Redis set once the change is committed:
 
