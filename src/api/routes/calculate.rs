@@ -28,7 +28,7 @@ pub struct CalculateRequest {
     pub count_katu: Option<i32>,
     pub miss_count: i32,
     /// The play's osu!stable total score. Vanilla osu!standard pp estimates slider breaks from it.
-    pub total_score: Option<i32>,
+    pub total_score: Option<i64>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -242,7 +242,7 @@ impl CalculateRequest {
                 n50: self.count_50? as u32,
                 n_geki: self.count_geki? as u32,
                 n_katu: self.count_katu? as u32,
-                total_score: self.total_score? as u32,
+                total_score: self.total_score?.min(u32::MAX.into()) as u32,
             })
         };
         let accuracy = || Some(PlayResult::Accuracy(self.accuracy? as f64));
@@ -425,7 +425,7 @@ mod tests {
             count_geki: hit(3),
             count_katu: hit(4),
             miss_count: 0,
-            total_score: hit(5),
+            total_score: hit(5).map(i64::from),
         }
     }
 

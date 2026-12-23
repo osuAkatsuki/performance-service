@@ -44,7 +44,7 @@ pub struct BeatmapScore {
     #[sqlx(rename = "katus_count")]
     pub count_katu: i32,
     #[sqlx(rename = "score")]
-    pub total_score: i32,
+    pub total_score: i64,
     pub privileges: i32,
     /// The variants the player is exempt from automatic restriction in: 1 vanilla, 2 relax, 4 autopilot
     pub whitelist: i32,
@@ -667,7 +667,7 @@ fn new_pp(
                             n50: hits.count_50,
                             n_geki: hits.count_geki,
                             n_katu: hits.count_katu,
-                            total_score: score.total_score.max(0) as u32,
+                            total_score: score.total_score.clamp(0, u32::MAX.into()) as u32,
                         },
                     };
                     let result = vanilla::performance(difficulty.clone(), &play);
@@ -748,7 +748,7 @@ mod tests {
     const RANKED: i32 = 2;
     const PENDING: i32 = 0;
 
-    fn score(id: i64, user_id: i32, pp: f32, total_score: i32, completed: i32) -> BeatmapScore {
+    fn score(id: i64, user_id: i32, pp: f32, total_score: i64, completed: i32) -> BeatmapScore {
         BeatmapScore {
             id,
             user_id,

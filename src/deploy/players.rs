@@ -58,7 +58,7 @@ struct RankedBest {
     #[sqlx(flatten)]
     score: RankedScore,
     #[sqlx(rename = "score")]
-    total_score: i32,
+    total_score: i64,
     mods: i32,
 }
 
@@ -95,7 +95,7 @@ impl BestScoreStats {
             avg_accuracy,
             ranked_score: bests
                 .iter()
-                .map(|best| u64::from(best.total_score.max(0) as u32))
+                .map(|best| best.total_score.max(0) as u64)
                 .sum(),
             grades,
         }
@@ -437,6 +437,18 @@ mod tests {
             ranked_score: 1,
             ..stats
         }));
+    }
+
+    #[test]
+    fn ranked_score_counts_scores_over_the_32_bit_limit() {
+        let best = |total_score| RankedBest {
+            score: best(4, 100.0, 100, 0, 10).score,
+            total_score,
+            mods: 0,
+        };
+
+        let stats = BestScoreStats::new(&[best(5_000_000_000), best(1_000_000), best(-1)], 0);
+        assert_eq!(stats.ranked_score, 5_001_000_000);
     }
 
     #[test]
