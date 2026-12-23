@@ -86,7 +86,7 @@ APP_COMPONENT=deploy cargo run --release
 
 ## Repairs
 
-What is derived from scores goes out of date when something other than a submission changes the scores, their player or their beatmap. A repair makes it right again: each player's best score on a beatmap, the beatmap's first place, and the player's pp, accuracy, ranked score, grade counts and place on the leaderboards. It doesn't calculate pp.
+What is derived from scores goes out of date when something other than a submission changes the scores, their player or their beatmap. A repair makes it right again: each player's best score on a beatmap, the beatmap's first place, and the player's pp, accuracy, ranked score, grade counts and place on the leaderboards. It doesn't calculate pp, except for recent plays that have none.
 
 The `processor` component runs repairs one at a time from the durable RabbitMQ queue `repairs`. It finds most of what to repair itself. For the first two rows below, it compares the database with its last check, which it keeps in Redis:
 
@@ -96,6 +96,7 @@ The `processor` component runs repairs one at a time from the durable RabbitMQ q
 | A beatmap started or stopped being ranked, approved, loved or qualified | `beatmaps.ranked` | minute |
 | A beatmap was updated or deleted | First places whose md5 no beatmap has | 10 minutes |
 | A player's scores were removed, or another one was made their best | The service that did it asks | 10 seconds |
+| A play from the last 7 days got 0 pp because it couldn't be calculated | Calculates the plays with 0 pp on that beatmap again | 6 hours |
 | Anything else | A player's bests, first places or stats don't match their scores | week, a few players each minute |
 
 The last one is a safety net. When it finds something, the log says `Queueing a repair` with the cause `check of all players`, and something is changing scores or stats without a repair. It doesn't compare 4K and 7K stats or the leaderboards in Redis.

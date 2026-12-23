@@ -1,15 +1,17 @@
 //! Recalculating one beatmap in one scope: the pp of its selected scores, each player's best score,
 //! the stats a changed best moves, and the beatmap's first place. Its writes share one transaction.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::DerefMut;
 use std::sync::Arc;
 
 use anyhow::anyhow;
 use sqlx::Connection;
+use vanilla_pp::model::hit_object::HitObjectKind;
 
+use super::osu_files::OsuFiles;
 use super::rules::{self, Grade, Hits, RankingMetric};
-use super::{ChangeLog, DeployFilters, RecalculationRun, Scope};
+use super::{ChangeLog, DeployFilters, PpCaps, RecalculationRun, Scope};
 use crate::context::Context;
 use crate::usecases::vanilla_performance as vanilla;
 
@@ -244,6 +246,93 @@ impl BeatmapRepair {
     }
 }
 
+/// Calculates the pp of all the beatmap's passes that have none, and stores what isn't zero. Returns
+/// whose plays got pp. Their bests, first places and stats are left for a repair of these players.
+///
+/// A play that score-service would have restricted the player for keeps 0 pp, for staff to look at.
+pub async fn retry_zero_pp(
+    beatmap_md5: &str,
+    scope: Scope,
+    caps: &PpCaps,
+    ctx: Arc<Context>,
+) -> anyhow::Result<BTreeSet<i32>> {
+    let mut without_pp = fetch_scores(beatmap_md5, scope, "s.pp = 0", ctx.clone()).await?;
+    without_pp.retain(|score| score.selected);
+    let Some(score) = without_pp.first() else {
+        return Ok(BTreeSet::new());
+    };
+    let bytes = OsuFiles::new(None)
+        .read(score.beatmap_id, beatmap_md5, ctx.clone())
+        .await?;
+
+    // On a thread of its own, so that a slow calculation blocks nothing and a panic is an error
+    let calculation = tokio::task::spawn_blocking(move || {
+        check_calculable(&bytes)?;
+        let new_pp = new_pp(scope, &bytes, &without_pp.iter().collect::<Vec<_>>())?;
+        anyhow::Ok((without_pp, new_pp))
+    });
+    let (without_pp, new_pp) = calculation.await??;
+
+    let mut gained = BTreeSet::new();
+    for score in &without_pp {
+        let pp = new_pp[&score.id];
+        if pp <= 0.0 {
+            continue;
+        }
+        if reaches_cap(scope, score, pp, caps) {
+            log::warn!(
+                beatmap_md5 = beatmap_md5,
+                mode = scope.mode,
+                rx = scope.rx,
+                score_id = score.id,
+                user_id = score.user_id,
+                new_pp = pp;
+                "Play without pp left at 0: its pp reaches the automatic restriction cap",
+            );
+            continue;
+        }
+        let table = scope.scores_table();
+        sqlx::query(&format!("UPDATE {table} SET pp = ? WHERE id = ?"))
+            .bind(pp)
+            .bind(score.id)
+            .execute(ctx.database.get().await?.deref_mut())
+            .await?;
+        gained.insert(score.user_id);
+    }
+    Ok(gained)
+}
+
+/// Rejects beatmaps that would take too long to calculate. A thread that calculates can't be stopped,
+/// so this has to happen before.
+fn check_calculable(beatmap_bytes: &[u8]) -> anyhow::Result<()> {
+    const DAY_MS: f64 = 24.0 * 60.0 * 60.0 * 1000.0;
+
+    let beatmap = vanilla_pp::Beatmap::from_bytes(beatmap_bytes)?;
+    beatmap.check_suspicion()?;
+    // The library only looks at when objects start
+    let is_within_a_day = beatmap.hit_objects.iter().all(|object| {
+        let duration = match &object.kind {
+            HitObjectKind::Spinner(spinner) => spinner.duration,
+            HitObjectKind::Hold(hold) => hold.duration,
+            HitObjectKind::Circle | HitObjectKind::Slider(_) => 0.0,
+        };
+        object.start_time.abs() <= DAY_MS && duration <= DAY_MS
+    });
+    if !is_within_a_day {
+        return Err(anyhow!("the beatmap is longer than a day"));
+    }
+    Ok(())
+}
+
+/// Whether score-service would have restricted the player, had the score been submitted with this pp.
+fn reaches_cap(scope: Scope, score: &BeatmapScore, pp: f32, caps: &PpCaps) -> bool {
+    let exempt = 1 << scope.rx;
+    rules::is_ranked(score.ranked)
+        && score.privileges & 1 != 0
+        && score.whitelist & exempt == 0
+        && pp >= caps.cap(scope.rx, score.mods)
+}
+
 pub(super) async fn recalculate_beatmap(
     beatmap_md5: &str,
     scope: Scope,
@@ -351,19 +440,13 @@ fn flag_scores_reaching_cap(
     run: &RecalculationRun,
 ) -> usize {
     let caps = &run.pp_caps[&scope.mode];
-    let exempt = 1 << scope.rx;
     let mut flagged = 0;
     for change in pp_changes {
         let Some(score) = scores.iter().find(|score| score.id == change.score_id) else {
             continue;
         };
         let cap = caps.cap(scope.rx, score.mods);
-        if rules::is_ranked(score.ranked)
-            && score.privileges & 1 != 0
-            && score.whitelist & exempt == 0
-            && change.new >= cap
-            && change.old < cap
-        {
+        if reaches_cap(scope, score, change.new, caps) && change.old < cap {
             flagged += 1;
             log::warn!(
                 beatmap_md5 = beatmap_md5,
@@ -714,7 +797,7 @@ fn new_pp(
                             .mods(score.mods as u32)
                             .combo(score.max_combo as u32)
                             .misses(score.count_miss as u32)
-                            .accuracy(score.accuracy)
+                            .accuracy(score.hits().accuracy(scope.mode))
                             .calculate();
                     pp.insert(score.id, relax_autopilot_stored_value(result.pp as f32));
                 }
@@ -747,7 +830,7 @@ fn new_pp(
                         .lazer(false)
                         .combo(score.max_combo as u32)
                         .misses(score.count_miss as u32)
-                        .accuracy(f64::from(score.accuracy))
+                        .accuracy(f64::from(score.hits().accuracy(scope.mode)))
                         .calculate();
                     pp.insert(score.id, relax_autopilot_stored_value(result.pp() as f32));
                 }
@@ -980,5 +1063,17 @@ mod tests {
 
         assert_eq!(plan.first_place, None);
         assert!(plan.status_changes.is_empty() && plan.affected_users.is_empty());
+    }
+
+    #[test]
+    fn beatmaps_longer_than_a_day_are_not_calculated() {
+        let check = |hit_objects: &str| {
+            let beatmap = format!("osu file format v14\n\n[HitObjects]\n{hit_objects}");
+            check_calculable(beatmap.as_bytes())
+        };
+
+        assert!(check("256,192,1000,12,0,5000\n100,100,6000,1,0").is_ok());
+        assert!(check("256,192,1000,12,0,100000000\n").is_err());
+        assert!(check("100,100,1000,1,0\n100,100,90000000,1,0").is_err());
     }
 }
