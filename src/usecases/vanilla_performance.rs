@@ -1,11 +1,14 @@
 //! Vanilla pp (plays without relax or autopilot), as osu! computes it for stable scores.
 
 use anyhow::anyhow;
+
+use crate::usecases::total_score::{possible_total_scores, Hits};
 use vanilla_pp::any::{DifficultyAttributes, PerformanceAttributes};
 use vanilla_pp::model::mode::GameMode;
 use vanilla_pp::{Beatmap, Difficulty};
 
 /// What a play achieved.
+#[derive(Clone)]
 pub enum PlayResult {
     /// Its own hit counts and osu!stable total score, as osu! uses them.
     HitCounts {
@@ -14,17 +17,62 @@ pub enum PlayResult {
         n50: u32,
         n_geki: u32,
         n_katu: u32,
-        total_score: u32,
+        total_score: i64,
     },
     /// Only its accuracy in percent; the hit counts are estimated from it.
     Accuracy(f64),
 }
 
+#[derive(Clone)]
 pub struct Play {
     pub mods: u32,
     pub max_combo: u32,
     pub misses: u32,
     pub result: PlayResult,
+}
+
+impl Play {
+    /// See `total_score::possible_total_scores`. None for the other modes, and without hit counts.
+    pub fn possible_total_scores(
+        &self,
+        beatmap: &Beatmap,
+        difficulty: &DifficultyAttributes,
+    ) -> Option<Vec<i64>> {
+        let DifficultyAttributes::Osu(difficulty) = difficulty else {
+            return None;
+        };
+        let PlayResult::HitCounts {
+            n300,
+            n100,
+            n50,
+            total_score,
+            ..
+        } = self.result
+        else {
+            return None;
+        };
+        let hits = Hits {
+            mods: self.mods,
+            max_combo: self.max_combo,
+            n300,
+            n100,
+            n50,
+        };
+        Some(possible_total_scores(
+            total_score,
+            &hits,
+            beatmap,
+            difficulty,
+        ))
+    }
+
+    pub fn with_total_score(&self, real: i64) -> Self {
+        let mut play = self.clone();
+        if let PlayResult::HitCounts { total_score, .. } = &mut play.result {
+            *total_score = real;
+        }
+        play
+    }
 }
 
 /// The difficulty of a beatmap played in a mode with mods.
@@ -64,7 +112,8 @@ pub fn performance(difficulty: DifficultyAttributes, play: &Play) -> Performance
             .n50(n50)
             .n_geki(n_geki)
             .n_katu(n_katu)
-            .legacy_total_score(total_score),
+            // osu! takes it as an unsigned 32-bit number
+            .legacy_total_score(total_score.clamp(0, u32::MAX.into()) as u32),
         PlayResult::Accuracy(accuracy) => performance.accuracy(accuracy),
     }
     .calculate()
