@@ -33,7 +33,7 @@ pub async fn update_player(
 /// Corrects the leaderboards of a scope wherever they differ from the database: for players who
 /// haven't gained pp for too long, or changed country, or whom a failed update missed.
 pub async fn correct(scope: Scope, ctx: &Context, redis: &SharedRedis) -> anyhow::Result<()> {
-    // Redis first: the database then has at least what a submission wrote to Redis before
+    // Redis first: score-service writes there before the database, which then has time to follow
     let stored = stored_leaderboards(scope, redis).await?;
     let expected = expected_leaderboards(scope, ctx).await?;
 
