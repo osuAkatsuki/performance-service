@@ -127,7 +127,7 @@ For the website's beatmap search, the `processor` component keeps `beatmap_pp` u
 |------|------|
 | Beatmaps that are new, were updated, or became ranked or loved | Every 10 minutes, 3,000 at most, and the most played ones first |
 | All beatmaps, after a formula changed | The same way, which takes most of a day. Count up `FORMULA_VERSION` in `src/beatmap_pp/calculation.rs` with the change; a test fails until then |
-| Beatmaps whose `.osu` file is missing | Again after 30 days |
+| Beatmaps whose `.osu` file is missing | Again after 30 days, or after a day if beatmaps-service only has another version |
 | How many players farm each beatmap, and with which mods | Every 3 hours, from the 50 best plays of up to 1,000 active players in each mode |
 
 ## Rework Recalculation

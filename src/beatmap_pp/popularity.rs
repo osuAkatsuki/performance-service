@@ -37,7 +37,7 @@ pub async fn count(ctx: &Arc<Context>) -> anyhow::Result<()> {
         let mut counts = Counts::new();
         for &user_id in &players {
             for (beatmap_id, mods) in best_plays(user_id, scope, ctx).await? {
-                if let Some(mods) = mods_to_look_for(mods) {
+                if let Some(mods) = mods_to_look_for(scope.mode, mods) {
                     *counts
                         .entry(beatmap_id)
                         .or_default()
@@ -99,9 +99,10 @@ async fn best_plays(user_id: i32, scope: Scope, ctx: &Context) -> anyhow::Result
 }
 
 /// Which of the mods that somebody can look for a play counts for, if any. Those that don't change
-/// how difficult a beatmap is are ignored, and HD is with anything but DT.
-fn mods_to_look_for(mods: i32) -> Option<i32> {
-    match mods & (EZ | HD | HR | DT | HT | FL) {
+/// how difficult a beatmap is are ignored: HD is with anything but DT, and HD and HR are in mania.
+fn mods_to_look_for(mode: i32, mods: i32) -> Option<i32> {
+    let ignored = if mode == 3 { HD | HR } else { 0 };
+    match mods & (EZ | HD | HR | DT | HT | FL) & !ignored {
         0 | HD => Some(0),
         m if m & !HD == HR => Some(HR),
         m if m & !HD == DT => Some(m),
@@ -220,7 +221,14 @@ mod tests {
             (HT, None),
             (HD | FL, None),
         ] {
-            assert_eq!(mods_to_look_for(mods), wanted, "mods {mods}");
+            assert_eq!(mods_to_look_for(0, mods), wanted, "mods {mods}");
+        }
+        for (mods, wanted) in [(HR, 0), (HD | DT, DT), (HR | DT, DT)] {
+            assert_eq!(
+                mods_to_look_for(3, mods),
+                Some(wanted),
+                "mods {mods} in mania"
+            );
         }
     }
 

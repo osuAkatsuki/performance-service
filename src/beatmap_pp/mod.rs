@@ -35,14 +35,15 @@ const POPULARITY_INTERVAL: Duration = Duration::from_secs(3 * 60 * 60);
 pub async fn keep_up_to_date(ctx: Arc<Context>) {
     let last_count = Mutex::new(None::<Instant>);
     repeat("pp of beatmaps", INTERVAL, TIMEOUT, || async {
-        calculation::calculate_outdated(&ctx).await?;
+        let calculated = calculation::calculate_outdated(&ctx).await;
 
         let mut last_count = last_count.lock().await;
         if last_count.is_none_or(|last| last.elapsed() >= POPULARITY_INTERVAL) {
             popularity::count(&ctx).await?;
             *last_count = Some(Instant::now());
         }
-        Ok(())
+        // Not earlier, because players farm even if some files can't be fetched.
+        calculated
     })
     .await
 }
