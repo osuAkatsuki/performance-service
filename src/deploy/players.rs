@@ -1,5 +1,4 @@
-//! A player's stats in one scope after their scores changed, as score-service computes them, and
-//! their place on the Redis leaderboards.
+//! A player's stats in one scope after their scores changed, as score-service computes them.
 
 use std::ops::DerefMut;
 use std::sync::Arc;
@@ -7,7 +6,10 @@ use std::sync::Arc;
 use super::leaderboards;
 use super::rules::{self, GradeCounts, Hits};
 use super::shared_redis::SharedRedis;
-use super::{RecalculationRun, Scope};
+use super::{
+    unix_time, wait_out_race_margin, RecalculationRun, Scope, MAX_CATCH_UP_PASSES,
+    RACE_MARGIN_SECONDS,
+};
 use crate::context::Context;
 
 #[derive(sqlx::FromRow)]
@@ -49,54 +51,6 @@ impl RankedScore {
 
 const SCORE_COLUMNS: &str = "s.id, s.pp, s.completed, s.misses_count, s.300_count, s.100_count,
     s.50_count, s.gekis_count, s.katus_count";
-
-/// Recalculates a player's total pp and accuracy. Ranked score and grade counts already moved with
-/// each beatmap.
-pub async fn recalculate_total_pp(
-    user_id: i32,
-    scope: Scope,
-    ctx: Arc<Context>,
-    redis: &SharedRedis,
-    run: &RecalculationRun,
-) -> anyhow::Result<()> {
-    let (top_plays, ranked_scores) = top_plays(user_id, scope, ctx.clone(), run).await?;
-    let top_plays: Vec<(f64, f64)> = top_plays
-        .iter()
-        .map(|score| (f64::from(score.pp), score.accuracy(scope.mode)))
-        .collect();
-    let (total_pp, accuracy) = rules::total_pp_and_accuracy(&top_plays, ranked_scores);
-
-    if !run.dry_run {
-        sqlx::query(
-            "UPDATE user_stats SET pp = ?, avg_accuracy = ? WHERE user_id = ? AND mode = ?",
-        )
-        .bind(total_pp)
-        .bind(accuracy)
-        .bind(user_id)
-        .bind(scope.stats_mode())
-        .execute(ctx.database.get().await?.deref_mut())
-        .await?;
-    }
-
-    log::info!(
-        user_id = user_id,
-        mode = scope.mode,
-        rx = scope.rx,
-        total_pp = total_pp,
-        accuracy = accuracy,
-        ranked_scores = ranked_scores,
-        dry_run = run.dry_run;
-        "Player stats",
-    );
-
-    if run.dry_run {
-        return Ok(());
-    }
-    if scope.is_mania() {
-        rebuild_mania_key_stats(user_id, ctx.clone()).await?;
-    }
-    leaderboards::update_player(user_id, scope, &ctx, redis).await
-}
 
 /// A player's best score on a ranked beatmap.
 #[derive(sqlx::FromRow)]
@@ -205,6 +159,49 @@ pub async fn rebuild_stats(
     leaderboards::update_player(user_id, scope, &ctx, redis).await
 }
 
+/// Rebuilds the player's stats again while a submission of theirs may have raced the last rebuild.
+pub async fn rebuild_stats_past_submissions(
+    user_id: i32,
+    scope: Scope,
+    ctx: &Arc<Context>,
+    redis: &SharedRedis,
+) -> anyhow::Result<()> {
+    for _ in 0..MAX_CATCH_UP_PASSES {
+        let started = unix_time()?;
+        rebuild_stats(user_id, scope, ctx.clone(), redis).await?;
+        if !waited_for_submissions(user_id, scope, started, ctx).await? {
+            return Ok(());
+        }
+    }
+    anyhow::bail!("player {user_id} kept submitting scores in {scope:?} during their rebuild")
+}
+
+/// If a submission of the player may have raced what was read since `started`, waits until all it
+/// writes is written, and returns true.
+pub async fn waited_for_submissions(
+    user_id: i32,
+    scope: Scope,
+    started: i32,
+    ctx: &Context,
+) -> anyhow::Result<bool> {
+    let newest_pass: Option<i32> = sqlx::query_scalar(&format!(
+        "SELECT MAX(time) FROM {}
+        WHERE userid = ? AND play_mode = ? AND completed IN (2, 3)
+            AND time BETWEEN ? AND UNIX_TIMESTAMP()",
+        scope.scores_table()
+    ))
+    .bind(user_id)
+    .bind(scope.mode)
+    .bind(started - RACE_MARGIN_SECONDS)
+    .fetch_one(ctx.database.get().await?.deref_mut())
+    .await?;
+    let Some(time) = newest_pass else {
+        return Ok(false);
+    };
+    wait_out_race_margin(time).await?;
+    Ok(true)
+}
+
 /// Whether the player's stored stats differ from what their best scores add up to.
 pub async fn stats_are_wrong(user_id: i32, scope: Scope, ctx: &Context) -> anyhow::Result<bool> {
     let Some(stored) = stored_stats(user_id, scope, ctx).await? else {
@@ -250,6 +247,40 @@ async fn stats_from_bests(
     .fetch_all(ctx.database.get().await?.deref_mut())
     .await?;
     Ok(BestScoreStats::new(&bests, scope.mode))
+}
+
+/// Logs the stats that a dry run's changes would give a player.
+pub async fn log_planned_stats(
+    user_id: i32,
+    scope: Scope,
+    ctx: &Context,
+    run: &RecalculationRun,
+) -> anyhow::Result<()> {
+    let table = scope.scores_table();
+    let passes: Vec<RankedBest> = sqlx::query_as(&format!(
+        "SELECT {SCORE_COLUMNS}, s.score, s.mods FROM {table} s
+        INNER JOIN beatmaps b USING(beatmap_md5)
+        WHERE s.userid = ? AND s.play_mode = ? AND s.completed IN (2, 3) AND b.ranked IN (2, 3)"
+    ))
+    .bind(user_id)
+    .bind(scope.mode)
+    .fetch_all(ctx.database.get().await?.deref_mut())
+    .await?;
+
+    let mut bests = Vec::new();
+    for mut pass in passes {
+        let (pp, completed) = run.planned(pass.score.id).await;
+        pass.score.pp = pp.unwrap_or(pass.score.pp);
+        if completed.unwrap_or(pass.score.completed) == 3 {
+            bests.push(pass);
+        }
+    }
+    bests.sort_by(|a, b| b.score.pp.total_cmp(&a.score.pp));
+
+    let old = stored_stats(user_id, scope, ctx).await?;
+    let new = BestScoreStats::new(&bests, scope.mode);
+    log::info!(user_id = user_id, mode = scope.mode, rx = scope.rx, old:? = old, new:? = new; "Planned player stats");
+    Ok(())
 }
 
 /// The key counts of mania that have a leaderboard of their own.
@@ -368,70 +399,6 @@ async fn rebuild_mania_key_stats(user_id: i32, ctx: Arc<Context>) -> anyhow::Res
         .await?;
     }
     Ok(())
-}
-
-/// The player's top 100 best scores on ranked beatmaps by pp, and how many they have up to the
-/// bonus pp limit, as score-service reads them.
-async fn top_plays(
-    user_id: i32,
-    scope: Scope,
-    ctx: Arc<Context>,
-    run: &RecalculationRun,
-) -> anyhow::Result<(Vec<RankedScore>, i64)> {
-    let table = scope.scores_table();
-
-    if !run.dry_run {
-        let top_plays = sqlx::query_as(&format!(
-            "SELECT {SCORE_COLUMNS} FROM {table} s
-            INNER JOIN beatmaps b USING(beatmap_md5)
-            WHERE s.userid = ? AND s.play_mode = ? AND s.completed = 3 AND b.ranked IN (2, 3)
-            ORDER BY s.pp DESC
-            LIMIT 100"
-        ))
-        .bind(user_id)
-        .bind(scope.mode)
-        .fetch_all(ctx.database.get().await?.deref_mut())
-        .await?;
-
-        let ranked_scores: i64 = sqlx::query_scalar(&format!(
-            "SELECT COUNT(*) FROM (
-                SELECT 1 FROM {table} s
-                INNER JOIN beatmaps b USING(beatmap_md5)
-                WHERE s.userid = ? AND s.play_mode = ? AND s.completed = 3 AND b.ranked IN (2, 3)
-                LIMIT ?
-            ) ranked"
-        ))
-        .bind(user_id)
-        .bind(scope.mode)
-        .bind(rules::BONUS_PP_RANKED_SCORES_LIMIT)
-        .fetch_one(ctx.database.get().await?.deref_mut())
-        .await?;
-
-        return Ok((top_plays, ranked_scores));
-    }
-
-    // A dry run wrote nothing, so it applies the planned pp and statuses to every passed score.
-    let mut scores: Vec<RankedScore> = sqlx::query_as(&format!(
-        "SELECT {SCORE_COLUMNS} FROM {table} s
-        INNER JOIN beatmaps b USING(beatmap_md5)
-        WHERE s.userid = ? AND s.play_mode = ? AND s.completed IN (2, 3) AND b.ranked IN (2, 3)"
-    ))
-    .bind(user_id)
-    .bind(scope.mode)
-    .fetch_all(ctx.database.get().await?.deref_mut())
-    .await?;
-
-    for score in &mut scores {
-        let (pp, completed) = run.planned(score.id).await;
-        score.pp = pp.unwrap_or(score.pp);
-        score.completed = completed.unwrap_or(score.completed);
-    }
-    scores.retain(|score| score.completed == 3);
-    scores.sort_by(|a, b| b.pp.total_cmp(&a.pp));
-
-    let ranked_scores = (scores.len() as i64).min(rules::BONUS_PP_RANKED_SCORES_LIMIT);
-    scores.truncate(100);
-    Ok((scores, ranked_scores))
 }
 
 #[cfg(test)]

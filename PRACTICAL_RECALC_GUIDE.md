@@ -14,9 +14,6 @@ For each scope (a mode with vanilla, relax or autopilot), it:
      scores: the most pp, then the highest score, then the earliest, as score-service does. A score
      the player chose with bancho's `!overwrite` (`is_overwrite`) takes their earlier ones out of
      the running;
-   - where a best moves to another score on a ranked beatmap, the player's ranked score and grade
-     counts change by the same amounts a submission would make, and where a player's first best
-     appears (a pass whose pp failed to calculate at submission), its score and grade are added;
    - the beatmap's first place is chosen again, on beatmaps with leaderboards: the best of a public
      player by score (vanilla) or pp (relax, autopilot), the earliest on a tie.
 
@@ -37,8 +34,9 @@ For each scope (a mode with vanilla, relax or autopilot), it:
    within 30 seconds of its recalculation is recalculated again, after those 30 seconds have
    passed, until none is left (at most 5 passes). This adds about a minute per scope.
 3. **Recalculates the stats of every player whose scores changed** (with `DEPLOY_TOTAL_PP=1`):
-   total pp and average accuracy as score-service computes them, their Redis leaderboard places
-   (public players who gained pp in the last 60 days are listed), and a cached stats refresh.
+   total pp, average accuracy, ranked score and grade counts are rebuilt from their bests, the same
+   way as in repairs. Their Redis leaderboard places (public players who gained pp in the last 60
+   days are listed) and cached stats follow.
 
 `scores_first` stores each score id once, and vanilla and relax score ids overlap. A first place
 whose score id is already another first place is left as it is and counted as a conflict.
@@ -142,11 +140,11 @@ chosen again on every beatmap that has one, since a repaired score can become ei
 
 ### 5. Rebuild every leaderboard from stored pp
 
-`DEPLOY_KEEP_PP=1` gives no score new pp and reads no `.osu` files. It chooses bests, ranked score,
-grades and first places again on every leaderboard of the scopes, from the stored pp. This repairs
-leaderboards a run didn't visit, such as relax and autopilot ones without a 0 pp score, and drift
-from outside the recalculation, such as first places still held by restricted players. It runs at
-database speed and can be repeated at any time.
+`DEPLOY_KEEP_PP=1` gives no score new pp and reads no `.osu` files. It chooses bests and first places
+again on every leaderboard of the scopes, from the stored pp. This repairs leaderboards a run didn't
+visit, such as relax and autopilot ones without a 0 pp score, and drift from outside the
+recalculation, such as first places still held by restricted players. It runs at database speed and
+can be repeated at any time.
 
 ```bash
 docker compose run --rm --no-deps \
@@ -195,12 +193,10 @@ player and pp; review them before or after the run.
 - **Undoing a run:** the changes file has one tab-separated line per change, with the old value,
   written before each beatmap's transaction commits:
   - `pp <table> <score_id> <old> <new>` and `completed <table> <score_id> <old> <new>`;
-  - `stats <user_stats mode> <user_id> <ranked score change> <old grade column> <new grade column>`;
   - `first_place <beatmap_md5> <mode> <rx> <old_score_id> <old_user_id> <new_score_id> <new_user_id>`,
     with `-` for a first place that didn't exist.
 
-  Restore the old values from it (for `stats`, subtract the ranked score change and move the grade
-  back), then recalculate the players' stats with `DEPLOY_TOTAL_PP_ONLY=1`.
+  Restore the old values from it, then recalculate the players' stats with `DEPLOY_TOTAL_PP_ONLY=1`.
 - **Player stats only:** `DEPLOY_TOTAL_PP_ONLY=1 DEPLOY_TOTAL_PP=1` recalculates the stats of every
   player with a score the filters select, from the stored score pp.
 
@@ -224,7 +220,7 @@ player and pp; review them before or after the run.
 | `DEPLOY_OSU_DIR` | Folder of `<beatmap_id>.osu` files to read before beatmaps-service | `/osu-files` |
 | `DEPLOY_PROGRESS_FILE` | File of finished beatmaps, when, and the players they changed; a re-run skips the beatmaps and recalculates the players | `/recalc/vanilla.progress` |
 | `DEPLOY_CHANGES_FILE` | File every change is appended to, with old values | `/recalc/vanilla.changes.tsv` |
-| `DEPLOY_KEEP_PP` | `1` = give no score new pp; only choose bests, ranked score, grades and first places again from the stored pp. Can't be combined with the score filters or `DEPLOY_TOTAL_PP_ONLY` | `1` |
+| `DEPLOY_KEEP_PP` | `1` = give no score new pp; only choose bests and first places again from the stored pp. Can't be combined with the score filters or `DEPLOY_TOTAL_PP_ONLY` | `1` |
 | `DEPLOY_BEATMAP_CONCURRENCY` | Beatmaps recalculated at once (default 10) | `10` |
 | `DEPLOY_PLAYER_CONCURRENCY` | Players recalculated at once (default 20) | `20` |
 

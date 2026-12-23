@@ -259,27 +259,6 @@ pub async fn newest_pass_on_beatmap(
     Ok(time)
 }
 
-/// The same for a pass of the player on any beatmap.
-pub async fn newest_pass_of_player(
-    user_id: i32,
-    scope: Scope,
-    since: i32,
-    ctx: Arc<Context>,
-) -> anyhow::Result<Option<i32>> {
-    let time = sqlx::query_scalar(&format!(
-        "SELECT MAX(time) FROM {}
-        WHERE userid = ? AND play_mode = ? AND completed IN (2, 3)
-            AND time BETWEEN ? AND UNIX_TIMESTAMP()",
-        scope.scores_table()
-    ))
-    .bind(user_id)
-    .bind(scope.mode)
-    .bind(since)
-    .fetch_one(ctx.database.get().await?.deref_mut())
-    .await?;
-    Ok(time)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
