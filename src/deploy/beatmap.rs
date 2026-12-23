@@ -1,5 +1,5 @@
 //! Recalculating one beatmap in one scope: the pp of its selected scores, each player's best score,
-//! the stats a changed best moves, and the beatmap's first place. Its writes share one transaction.
+//! and the beatmap's first place. Its writes share one transaction.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::DerefMut;

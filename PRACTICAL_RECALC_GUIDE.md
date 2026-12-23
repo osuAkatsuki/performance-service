@@ -197,7 +197,7 @@ player and pp; review them before or after the run.
     with `-` for a first place that didn't exist.
 
   Restore the old values from it, then recalculate the players' stats with `DEPLOY_TOTAL_PP_ONLY=1`.
-- **Player stats only:** `DEPLOY_TOTAL_PP_ONLY=1 DEPLOY_TOTAL_PP=1` recalculates the stats of every
+- **Player stats only:** `DEPLOY_TOTAL_PP_ONLY=1` recalculates the stats of every
   player with a score the filters select, from the stored score pp.
 
 ## Reference: Environment Variables
@@ -206,7 +206,7 @@ player and pp; review them before or after the run.
 |----------|-------------|---------|
 | `DEPLOY_MODES` | Comma-separated game modes (0=std, 1=taiko, 2=catch, 3=mania) | `0,1,2,3` |
 | `DEPLOY_RELAX_BITS` | Comma-separated variants (0=vanilla, 1=relax, 2=autopilot) | `0` |
-| `DEPLOY_TOTAL_PP` | `1` = recalculate the stats of players whose scores changed | `1` |
+| `DEPLOY_TOTAL_PP` | `1` = recalculate the stats of players whose scores changed. Without it, their stats go out of date | `1` |
 | `DEPLOY_TOTAL_PP_ONLY` | `1` = skip the beatmaps, only recalculate player stats | `0` |
 | `DEPLOY_PREVIEW` | `1` = log what would be recalculated, and exit | `1` |
 | `DEPLOY_DRY_RUN` | `1` = calculate and log without writing; with `DEPLOY_TOTAL_PP`, limited to 100,000 planned changes. Can't be combined with the progress or changes file | `1` |

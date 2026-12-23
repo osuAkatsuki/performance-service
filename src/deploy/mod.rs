@@ -779,6 +779,8 @@ pub async fn serve(context: Context) -> anyhow::Result<()> {
 
     if run.dry_run {
         log::info!("Dry run started; score, status, stats, first place, leaderboard, and cache writes will be logged but not performed");
+    } else if !deploy_args.total_pp {
+        log::warn!("Player stats will go out of date: this run changes scores without DEPLOY_TOTAL_PP. Run it with DEPLOY_TOTAL_PP_ONLY afterwards");
     }
 
     let mut failed_beatmaps = 0;
@@ -1252,7 +1254,7 @@ fn deploy_args_from_env() -> anyhow::Result<DeployArgs> {
             .map(|s| s.parse::<i32>().expect("failed to parse relax bits"))
             .collect::<Vec<_>>(),
         total_pp_only,
-        total_pp: total_pp_str.to_lowercase().trim() == "1",
+        total_pp: total_pp_only || total_pp_str.to_lowercase().trim() == "1",
         preview,
         dry_run,
         options,
@@ -1437,7 +1439,7 @@ fn deploy_args_from_input() -> anyhow::Result<DeployArgs> {
         modes,
         relax_bits,
         total_pp_only: total_only,
-        total_pp: total,
+        total_pp: total_only || total,
         preview: false,
         dry_run: false,
         options: RunOptions::from_env()?,
