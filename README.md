@@ -125,10 +125,12 @@ For the website's beatmap search, the `processor` component keeps `beatmap_pp` u
 
 | What | When |
 |------|------|
-| Beatmaps that are new, were updated, or became ranked or loved | Every 10 minutes, 3,000 at most, and the most played ones first |
-| All beatmaps, after a formula changed | The same way, which takes most of a day. Count up `FORMULA_VERSION` in `src/beatmap_pp/calculation.rs` with the change; a test fails until then |
-| Beatmaps whose `.osu` file is missing | Again after 30 days, or after a day if beatmaps-service only has another version |
+| Beatmaps that are new, were updated, or became ranked or loved | Every 10 minutes, 50,000 at most, and the most played ones first |
+| All beatmaps, after a formula changed | The same way, which takes a few hours. Count up `FORMULA_VERSION` in `src/beatmap_pp/calculation.rs` with the change; a test fails until then |
+| Beatmaps whose `.osu` file is missing | Again after a day |
 | How many players farm each beatmap, and with which mods | Every 3 hours, from the 50 best plays of up to 1,000 active players in each mode |
+
+It reads the `.osu` files from the folder `OSU_FILES_DIR` if that has the current version. For the others it asks beatmaps-service, which then only looks in its storage and at Nekoha: osu! is never asked, because players need those requests. Without the folder it still works, but only as fast as files can be fetched.
 
 ## Rework Recalculation
 

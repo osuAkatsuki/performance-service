@@ -1,6 +1,5 @@
 //! Where the recalculation reads `.osu` files from.
 
-use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -8,7 +7,7 @@ use std::sync::Arc;
 use anyhow::anyhow;
 
 use crate::context::Context;
-use crate::usecases;
+use crate::usecases::beatmaps::{fetch_beatmap_osu_file, md5_hex, read_local_osu_file};
 
 /// Reads a beatmap's `.osu` file from a local folder when the folder has the version the scores
 /// were set on, and otherwise from beatmaps-service. A file of another version fails the beatmap:
@@ -39,18 +38,13 @@ impl OsuFiles {
         ctx: Arc<Context>,
     ) -> anyhow::Result<Vec<u8>> {
         if let Some(dir) = &self.dir {
-            match tokio::fs::read(dir.join(format!("{beatmap_id}.osu"))).await {
-                Ok(bytes) if md5_hex(&bytes) == beatmap_md5 => {
-                    self.read_locally.fetch_add(1, Ordering::Relaxed);
-                    return Ok(bytes);
-                }
-                Ok(_) => {}
-                Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
+            if let Some(bytes) = read_local_osu_file(dir, beatmap_id, beatmap_md5).await? {
+                self.read_locally.fetch_add(1, Ordering::Relaxed);
+                return Ok(bytes);
             }
         }
 
-        let bytes = usecases::beatmaps::fetch_beatmap_osu_file(beatmap_id, ctx).await?;
+        let bytes = fetch_beatmap_osu_file(beatmap_id, ctx).await?;
         self.fetched.fetch_add(1, Ordering::Relaxed);
         if md5_hex(&bytes) != beatmap_md5 {
             self.other_version.fetch_add(1, Ordering::Relaxed);
@@ -61,8 +55,4 @@ impl OsuFiles {
 
         Ok(bytes)
     }
-}
-
-fn md5_hex(bytes: &[u8]) -> String {
-    format!("{:x}", md5::compute(bytes))
 }

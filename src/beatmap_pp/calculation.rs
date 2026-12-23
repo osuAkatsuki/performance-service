@@ -14,22 +14,21 @@ use super::{MANIA_MODS, MODS};
 use crate::api::routes::calculate::{full_combo, AP, RX};
 use crate::context::Context;
 use crate::deploy::Scope;
-use crate::usecases::beatmaps::fetch_beatmap_osu_file;
+use crate::usecases::beatmaps::{fetch_beatmap_osu_file_without_osu, md5_hex, read_local_osu_file};
 
 /// Everything is calculated again when this changes. Count it up when a formula that players get pp
 /// with changes, which `the_formulas_are_those_of_this_version` notices.
 const FORMULA_VERSION: i16 = 1;
 /// A good play that isn't rare: the accuracy that the website says the pp is for.
 const ACCURACY: f32 = 98.0;
-/// With a run every 10 minutes, all 320,000 take most of a day, on a small part of one core.
-const MAX_BEATMAPS_PER_RUN: i32 = 3000;
+/// All 320,000 take a few runs when most files are in the local folder.
+const MAX_BEATMAPS_PER_RUN: i32 = 50_000;
+/// Each keeps up to one core busy, and the game needs the others.
 const CONCURRENT_BEATMAPS: usize = 4;
 /// With this many files that couldn't be fetched, something is down, and the next run goes on.
 const MAX_FAILURES_PER_RUN: usize = 20;
-/// A file that's missing may turn up, but most are of beatmaps that osu! no longer has.
-const DAYS_UNTIL_MISSING_FILE_IS_TRIED_AGAIN: i32 = 30;
-/// beatmaps-service sends an old file while osu! can't be asked for the new one.
-const DAYS_UNTIL_OLD_FILE_IS_TRIED_AGAIN: i32 = 1;
+/// Without the current file. beatmaps-service has it as soon as somebody plays the beatmap.
+const DAYS_UNTIL_NEXT_TRY: i32 = 1;
 
 const LOVED: i8 = 5;
 
@@ -50,17 +49,10 @@ struct GoodPlay {
     stars: Option<f32>,
 }
 
-/// What beatmaps-service has of a beatmap
-enum File {
-    Current(Vec<u8>),
-    OtherVersion,
-    Missing,
-}
-
 struct Calculation {
     beatmap: Beatmap,
-    /// Only without a file to calculate it from
-    days_until_next_try: Option<i32>,
+    /// Without it, `plays` are unknown.
+    has_file: bool,
     plays: Vec<GoodPlay>,
 }
 
@@ -104,7 +96,7 @@ pub async fn calculate_outdated(ctx: &Arc<Context>) -> anyhow::Result<()> {
             format!("couldn't store the pp of beatmap {beatmap_id}")
         })?;
         calculated += 1;
-        without_file += i32::from(calculation.days_until_next_try.is_some());
+        without_file += i32::from(!calculation.has_file);
     }
     log::info!(beatmaps = calculated, without_file = without_file, failures = failures; "Calculated the pp of beatmaps");
     Ok(())
@@ -137,36 +129,36 @@ async fn outdated_beatmaps(ctx: &Context) -> anyhow::Result<Vec<Beatmap>> {
 async fn calculate(beatmap: Beatmap, ctx: Arc<Context>) -> anyhow::Result<Calculation> {
     let (beatmap_id, mode, is_loved) = (beatmap.beatmap_id, beatmap.mode, beatmap.ranked == LOVED);
     let file = osu_file(&beatmap, &ctx).await?;
-    let days_until_next_try = match file {
-        File::Current(_) => None,
-        File::OtherVersion => Some(DAYS_UNTIL_OLD_FILE_IS_TRIED_AGAIN),
-        File::Missing => Some(DAYS_UNTIL_MISSING_FILE_IS_TRIED_AGAIN),
-    };
+    let has_file = file.is_some();
     let plays = match file {
-        File::Current(file) => tokio::task::spawn_blocking(move || good_plays(&file, mode, is_loved))
+        Some(file) => tokio::task::spawn_blocking(move || good_plays(&file, mode, is_loved))
             .await?
             .unwrap_or_else(|e| {
                 log::warn!(beatmap_id = beatmap_id, error = format!("{e:#}"); "Couldn't calculate the pp of a beatmap");
                 unknown_plays(mode)
             }),
-        File::OtherVersion | File::Missing => unknown_plays(mode),
+        None => unknown_plays(mode),
     };
     Ok(Calculation {
         beatmap,
-        days_until_next_try,
+        has_file,
         plays,
     })
 }
 
+/// Returns nothing if neither the local folder nor beatmaps-service has the current version.
 /// Whatever else beatmaps-service answers is an error, because it says nothing about the file.
-async fn osu_file(beatmap: &Beatmap, ctx: &Arc<Context>) -> anyhow::Result<File> {
-    match fetch_beatmap_osu_file(beatmap.beatmap_id, ctx.clone()).await {
-        Ok(file) if format!("{:x}", md5::compute(&file)) == beatmap.beatmap_md5 => {
-            Ok(File::Current(file))
+async fn osu_file(beatmap: &Beatmap, ctx: &Context) -> anyhow::Result<Option<Vec<u8>>> {
+    if let Some(dir) = &ctx.config.osu_files_dir {
+        let file = read_local_osu_file(dir, beatmap.beatmap_id, &beatmap.beatmap_md5).await?;
+        if file.is_some() {
+            return Ok(file);
         }
-        Ok(_) => Ok(File::OtherVersion),
+    }
+    match fetch_beatmap_osu_file_without_osu(beatmap.beatmap_id, ctx).await {
+        Ok(file) => Ok((md5_hex(&file) == beatmap.beatmap_md5).then_some(file)),
         Err(e) => match e.downcast_ref::<reqwest::Error>() {
-            Some(e) if e.status() == Some(StatusCode::NOT_FOUND) => Ok(File::Missing),
+            Some(e) if e.status() == Some(StatusCode::NOT_FOUND) => Ok(None),
             _ => Err(e),
         },
     }
@@ -225,7 +217,7 @@ fn playstyles(mode: i32) -> impl Iterator<Item = i32> {
 async fn store(calculation: &Calculation, ctx: &Context) -> anyhow::Result<()> {
     let Calculation {
         beatmap,
-        days_until_next_try,
+        has_file,
         plays,
     } = calculation;
     let mut connection = ctx.database.get().await?;
@@ -268,7 +260,7 @@ async fn store(calculation: &Calculation, ctx: &Context) -> anyhow::Result<()> {
     .bind(&beatmap.beatmap_md5)
     .bind(beatmap.ranked)
     .bind(FORMULA_VERSION)
-    .bind(days_until_next_try)
+    .bind((!has_file).then_some(DAYS_UNTIL_NEXT_TRY))
     .execute(&mut transaction)
     .await?;
     transaction.commit().await?;
