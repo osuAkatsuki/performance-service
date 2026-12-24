@@ -1,19 +1,15 @@
 //! The real total score of an osu!standard play without relax or autopilot.
 //!
 //! osu! sends total scores as 32-bit numbers, and the longest plays score more than those can hold, so they wrap around:
-//! what arrives is the real score minus some multiple of 2^32. The play's hits and combo limit what the real score can
-//! be, which usually leaves one multiple.
+//! what arrives is the real score minus some multiple of 2^32. The scores it can stand for are so far apart that a rough
+//! estimate of the score tells which one is real.
 
-use std::ops::RangeInclusive;
-
-use vanilla_pp::model::hit_object::HitObjectKind;
 use vanilla_pp::osu::OsuDifficultyAttributes;
-use vanilla_pp::Beatmap;
 
 const WRAP: i64 = 1 << 32;
 
-/// A completed spin past the ones a spinner needs is worth the most, and osu! counts at most 477 a minute.
-const MAX_SPINNER_SCORE_PER_SECOND: f64 = 1100.0 * 477.0 / 60.0;
+/// How far the real score can be from the estimate, as a share of the estimate.
+const MAX_ESTIMATE_ERROR: f64 = 0.25;
 
 /// What a play tells about its score, apart from the score itself.
 pub struct Hits {
@@ -24,65 +20,31 @@ pub struct Hits {
     pub n50: u32,
 }
 
-/// The total scores a play can really have, given the one osu! sent. None means that the play can't have been scored
-/// like this; more than one that its hits and combo can't tell them apart.
+/// The play's real total score, or the one osu! sent if none it can stand for is close to the estimate.
 ///
 /// Doesn't apply to plays with ScoreV2, which scores differently and only goes up to about a million.
-pub fn possible_total_scores(
-    sent: i64,
-    hits: &Hits,
-    beatmap: &Beatmap,
-    difficulty: &OsuDifficultyAttributes,
-) -> Vec<i64> {
-    let range = total_score_range(hits, beatmap, difficulty);
-    let lowest = *range.start();
-    let first = lowest + (sent.rem_euclid(WRAP) - lowest.rem_euclid(WRAP)).rem_euclid(WRAP);
-    (first..=*range.end()).step_by(WRAP as usize).collect()
+pub fn real_total_score(sent: i64, hits: &Hits, difficulty: &OsuDifficultyAttributes) -> i64 {
+    let estimate = estimated_total_score(hits, difficulty);
+    let wrapped = i64::from(sent as i32);
+    let wraps = ((estimate - wrapped as f64) / WRAP as f64).round() as i64;
+    let closest = wrapped + wraps * WRAP;
+
+    match (closest as f64 - estimate).abs() <= estimate * MAX_ESTIMATE_ERROR {
+        true => closest,
+        false => sent,
+    }
 }
 
-/// Every hit is worth its value, plus its value * (the combo before it - 1) * multipliers / 25.
-fn total_score_range(
-    hits: &Hits,
-    beatmap: &Beatmap,
-    difficulty: &OsuDifficultyAttributes,
-) -> RangeInclusive<i64> {
+/// A full combo's score, scaled down to the play's accuracy and combo. The combo counts twice: a shorter one has fewer
+/// hits, and each of them is worth less.
+fn estimated_total_score(hits: &Hits, difficulty: &OsuDifficultyAttributes) -> f64 {
     let [n300, n100, n50] = [hits.n300, hits.n100, hits.n50].map(f64::from);
-    let hit_count = n300 + n100 + n50;
     let hit_value = 300.0 * n300 + 100.0 * n100 + 50.0 * n50;
-    let max_combo = f64::from(hits.max_combo);
-    let beatmap_max_combo = f64::from(difficulty.max_combo);
-    let multiplier = difficulty.legacy_score_base_multiplier * mod_multiplier(hits.mods) / 25.0;
+    let accuracy = hit_value / (300.0 * (n300 + n100 + n50));
+    let combo = f64::from(hits.max_combo) / f64::from(difficulty.max_combo);
     let full_combo_bonus = difficulty.maximum_legacy_combo_score * mod_multiplier(hits.mods);
 
-    // No hit had more combo than the play's longest, nor more than it has in a full combo.
-    let most_combo_bonus = full_combo_bonus.min(300.0 * hit_count * max_combo * multiplier);
-    let slider_score = difficulty.nested_score_per_object * f64::from(difficulty.n_objects());
-    let most = hit_value + most_combo_bonus + slider_score + max_spinner_score(beatmap, hits.mods);
-
-    // Each combo missing from a full combo costs at most a 300 at the beatmap's full combo, and so does each hit that
-    // isn't a 300 cost at most the rest of a 300 at the play's longest combo.
-    let missing_combo = (beatmap_max_combo - max_combo).max(0.0);
-    let missing_hit_value = 200.0 * n100 + 250.0 * n50;
-    let least_combo_bonus = full_combo_bonus
-        - 300.0 * missing_combo * beatmap_max_combo * multiplier
-        - missing_hit_value * max_combo * multiplier
-        // osu! rounds the bonus of every hit down
-        - hit_count;
-    let least = hit_value + least_combo_bonus.max(0.0);
-
-    least.floor() as i64..=most.ceil() as i64
-}
-
-fn max_spinner_score(beatmap: &Beatmap, mods: u32) -> f64 {
-    let spinner_seconds: f64 = beatmap
-        .hit_objects
-        .iter()
-        .map(|object| match &object.kind {
-            HitObjectKind::Spinner(spinner) => spinner.duration / 1000.0,
-            _ => 0.0,
-        })
-        .sum();
-    spinner_seconds / clock_rate(mods) * MAX_SPINNER_SCORE_PER_SECOND
+    hit_value + full_combo_bonus * accuracy * combo.min(1.0).powi(2)
 }
 
 const NO_FAIL: u32 = 1;
@@ -94,17 +56,6 @@ const HALF_TIME: u32 = 1 << 8;
 const FLASHLIGHT: u32 = 1 << 10;
 const SPUN_OUT: u32 = 1 << 12;
 pub const SCORE_V2: u32 = 1 << 29;
-
-/// Nightcore plays have the double time mod as well.
-fn clock_rate(mods: u32) -> f64 {
-    if mods & DOUBLE_TIME != 0 {
-        1.5
-    } else if mods & HALF_TIME != 0 {
-        0.75
-    } else {
-        1.0
-    }
-}
 
 /// What the mods multiply the combo bonus of every hit by.
 fn mod_multiplier(mods: u32) -> f64 {
@@ -129,6 +80,7 @@ mod tests {
     use super::*;
     use crate::usecases::vanilla_performance;
     use vanilla_pp::any::DifficultyAttributes;
+    use vanilla_pp::Beatmap;
 
     const HDHRDTFL: u32 = HIDDEN | HARD_ROCK | DOUBLE_TIME | FLASHLIGHT;
 
@@ -159,9 +111,8 @@ mod tests {
             .sum()
     }
 
-    fn answers(objects: u32, n300: u32, max_combo: u32, sent: i64) -> Vec<i64> {
-        let beatmap = circles(objects);
-        let difficulty = vanilla_performance::difficulty(&beatmap, 0, HDHRDTFL).unwrap();
+    fn real(objects: u32, n300: u32, max_combo: u32, sent: i64) -> i64 {
+        let difficulty = vanilla_performance::difficulty(&circles(objects), 0, HDHRDTFL).unwrap();
         let DifficultyAttributes::Osu(difficulty) = difficulty else {
             unreachable!()
         };
@@ -173,74 +124,67 @@ mod tests {
             n100: 0,
             n50: 0,
         };
-        possible_total_scores(sent, &hits, &beatmap, &difficulty)
+        real_total_score(sent, &hits, &difficulty)
     }
 
     #[test]
     fn a_score_that_fits_in_32_bits_is_as_sent() {
-        let real = score_of_300s(1000, 1000);
-        assert_eq!(answers(1000, 1000, 1000, real), [real]);
+        let score = score_of_300s(1000, 1000);
+        assert_eq!(real(1000, 1000, 1000, score), score);
     }
 
     #[test]
     fn a_full_combo_that_wrapped_to_a_negative_number_gets_its_real_score() {
-        let real = score_of_300s(9000, 9000);
-        assert!(wrapped(real) < 0);
-        assert_eq!(answers(9000, 9000, 9000, wrapped(real)), [real]);
+        let score = score_of_300s(9000, 9000);
+        assert!(wrapped(score) < 0);
+        assert_eq!(real(9000, 9000, 9000, wrapped(score)), score);
     }
 
     #[test]
     fn a_full_combo_that_wrapped_to_a_positive_number_gets_its_real_score() {
-        let real = score_of_300s(12_000, 12_000);
-        assert!(real > 1 << 32 && wrapped(real) > 0);
-        assert_eq!(answers(12_000, 12_000, 12_000, wrapped(real)), [real]);
+        let score = score_of_300s(12_000, 12_000);
+        assert!(score > WRAP && wrapped(score) > 0);
+        assert_eq!(real(12_000, 12_000, 12_000, wrapped(score)), score);
     }
 
     #[test]
-    fn many_short_combos_cannot_wrap() {
-        let real = score_of_300s(10_000, 5);
-        assert_eq!(answers(12_000, 10_000, 5, real), [real]);
-        assert!(answers(12_000, 10_000, 5, -1_000_000_000).is_empty());
+    fn a_play_with_a_miss_gets_its_real_score() {
+        let score = score_of_300s(9000, 9000) + score_of_300s(1000, 1000);
+        assert!(wrapped(score) < 0);
+        assert_eq!(real(10_001, 10_000, 9000, wrapped(score)), score);
+    }
+
+    #[test]
+    fn a_real_score_stays_the_same() {
+        let score = score_of_300s(12_000, 12_000);
+        assert_eq!(real(12_000, 12_000, 12_000, score), score);
+    }
+
+    #[test]
+    fn scores_the_play_cannot_have_are_as_sent() {
+        for sent in [i32::MIN.into(), -1_000_000_000, -1, i64::MIN, i64::MAX] {
+            assert_eq!(real(12_000, 10_000, 5, sent), sent);
+            assert_eq!(real(1000, 0, 0, sent), sent);
+        }
     }
 
     #[test]
     fn score_v2_plays_keep_their_score() {
         let beatmap = circles(12_000);
-        let possible = |mods| {
-            let difficulty = vanilla_performance::difficulty(&beatmap, 0, mods).unwrap();
-            let play = vanilla_performance::Play {
-                mods,
-                max_combo: 12_000,
-                misses: 0,
-                result: vanilla_performance::PlayResult::HitCounts {
-                    n300: 11_760,
-                    n100: 240,
-                    n50: 0,
-                    n_geki: 0,
-                    n_katu: 0,
-                    total_score: 950_000,
-                },
-            };
-            play.possible_total_scores(&beatmap, &difficulty)
+        let difficulty = vanilla_performance::difficulty(&beatmap, 0, SCORE_V2).unwrap();
+        let play = vanilla_performance::Play {
+            mods: SCORE_V2,
+            max_combo: 12_000,
+            misses: 0,
+            result: vanilla_performance::PlayResult::HitCounts {
+                n300: 11_760,
+                n100: 240,
+                n50: 0,
+                n_geki: 0,
+                n_katu: 0,
+                total_score: 950_000,
+            },
         };
-
-        assert_eq!(possible(SCORE_V2), None);
-        // The same number can only have wrapped without it
-        assert!(possible(HDHRDTFL).is_some_and(|scores| !scores.contains(&950_000)));
-    }
-
-    #[test]
-    fn numbers_osu_never_sends_are_handled() {
-        for sent in [i64::MIN, i64::MAX] {
-            assert!(answers(1000, 1000, 1000, sent).is_empty());
-            assert!(answers(1000, u32::MAX, u32::MAX, sent).len() < 1000);
-        }
-    }
-
-    #[test]
-    fn hits_and_combo_cannot_always_tell_scores_apart() {
-        // One combo of 9,000 and any number of shorter ones
-        let answers = answers(16_000, 15_000, 9000, 1_500_000_000);
-        assert_eq!(answers, [1_500_000_000, 1_500_000_000 + (1 << 32)]);
+        assert_eq!(play.real_total_score(&difficulty), Some(950_000));
     }
 }

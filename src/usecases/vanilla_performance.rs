@@ -2,7 +2,7 @@
 
 use anyhow::anyhow;
 
-use crate::usecases::total_score::{possible_total_scores, Hits, SCORE_V2};
+use crate::usecases::total_score::{real_total_score, Hits, SCORE_V2};
 use vanilla_pp::any::{DifficultyAttributes, PerformanceAttributes};
 use vanilla_pp::model::mode::GameMode;
 use vanilla_pp::{Beatmap, Difficulty};
@@ -32,18 +32,8 @@ pub struct Play {
 }
 
 impl Play {
-    /// See `total_score::possible_total_scores`. None for the other modes, with ScoreV2, and without hit counts.
-    pub fn possible_total_scores(
-        &self,
-        beatmap: &Beatmap,
-        difficulty: &DifficultyAttributes,
-    ) -> Option<Vec<i64>> {
-        let DifficultyAttributes::Osu(difficulty) = difficulty else {
-            return None;
-        };
-        if self.mods & SCORE_V2 != 0 {
-            return None;
-        }
+    /// See `total_score::real_total_score`. None without hit counts; as sent for the other modes and with ScoreV2.
+    pub fn real_total_score(&self, difficulty: &DifficultyAttributes) -> Option<i64> {
         let PlayResult::HitCounts {
             n300,
             n100,
@@ -54,6 +44,12 @@ impl Play {
         else {
             return None;
         };
+        let DifficultyAttributes::Osu(difficulty) = difficulty else {
+            return Some(total_score);
+        };
+        if self.mods & SCORE_V2 != 0 {
+            return Some(total_score);
+        }
         let hits = Hits {
             mods: self.mods,
             max_combo: self.max_combo,
@@ -61,12 +57,7 @@ impl Play {
             n100,
             n50,
         };
-        Some(possible_total_scores(
-            total_score,
-            &hits,
-            beatmap,
-            difficulty,
-        ))
+        Some(real_total_score(total_score, &hits, difficulty))
     }
 
     pub fn with_total_score(&self, real: i64) -> Self {
