@@ -108,7 +108,10 @@ pub struct FirstPlace {
 /// What a beatmap's stored scores should become, decided from its scores alone.
 #[derive(Debug)]
 struct Plan {
+    mods_changes: Vec<Change<i32>>,
     pp_changes: Vec<Change<f32>>,
+    /// The mods of each score, as its pp was calculated with
+    mods: HashMap<i64, i32>,
     status_changes: Vec<Change<i32>>,
     /// Who should hold the first place: nobody on a beatmap without leaderboards
     first_place: Option<FirstPlace>,
@@ -259,61 +262,122 @@ pub async fn retry_zero_pp(
             continue;
         }
         let table = scope.scores_table();
-        sqlx::query(&format!("UPDATE {table} SET pp = ? WHERE id = ?"))
-            .bind(pp)
-            .bind(score.id)
-            .execute(ctx.database.get().await?.deref_mut())
-            .await?;
-        gained.insert(score.user_id);
+        // It can get or lose TD while its pp is calculated, which then isn't the pp it should have
+        let update = sqlx::query(&format!(
+            "UPDATE {table} SET pp = ? WHERE id = ? AND mods = ?"
+        ))
+        .bind(pp)
+        .bind(score.id)
+        .bind(score.mods)
+        .execute(ctx.database.get().await?.deref_mut())
+        .await?;
+        if update.rows_affected() > 0 {
+            gained.insert(score.user_id);
+        }
     }
     Ok(gained)
 }
 
-/// Adds the TD mod to plays, or removes it, and stores the pp they have that way. Returns whose plays
-/// changed. Their bests, first places and stats are left for a repair of these players.
-///
-/// Nobody is restricted for the pp a play gets back without TD: staff decided that it isn't touch.
-pub async fn set_touch_device(
-    beatmap_md5: &str,
+/// The plays of a beatmap that get or lose the TD mod, with everything that changes on the beatmap: their
+/// pp, and with it their players' bests and the first place.
+pub struct TouchDeviceChange {
     scope: Scope,
-    has_touch_device: &HashMap<i64, bool>,
-    ctx: Arc<Context>,
-) -> anyhow::Result<BTreeSet<i32>> {
-    let mut scores = fetch_scores(beatmap_md5, scope, "FALSE", ctx.clone()).await?;
-    scores.retain_mut(|score| {
-        let Some(&has_touch_device) = has_touch_device.get(&score.id) else {
-            return false;
-        };
-        let old_mods = score.mods;
-        score.mods = with_touch_device(old_mods, has_touch_device);
-        score.mods != old_mods
-    });
-    let (scores, new_pp) = calculate(beatmap_md5, scope, scores, ctx.clone()).await?;
+    beatmap_md5: String,
+    plan: Plan,
+    first_place_change: Option<FirstPlaceChange>,
+}
 
-    let mut changed = BTreeSet::new();
-    for score in &scores {
-        let pp = new_pp[&score.id];
-        let table = scope.scores_table();
-        sqlx::query(&format!("UPDATE {table} SET mods = ?, pp = ? WHERE id = ?"))
-            .bind(score.mods)
-            .bind(pp)
-            .bind(score.id)
-            .execute(ctx.database.get().await?.deref_mut())
-            .await?;
-        log::info!(
-            beatmap_md5 = beatmap_md5,
-            mode = scope.mode,
-            rx = scope.rx,
-            score_id = score.id,
-            user_id = score.user_id,
-            has_touch_device = has_touch_device[&score.id],
-            old_pp = score.pp,
-            new_pp = pp;
-            "Changed whether a play has TD",
-        );
-        changed.insert(score.user_id);
+impl TouchDeviceChange {
+    /// `has_touch_device` says for some of the beatmap's plays whether they should have the mod.
+    pub async fn plan(
+        beatmap_md5: &str,
+        scope: Scope,
+        has_touch_device: &HashMap<i64, bool>,
+        ctx: Arc<Context>,
+    ) -> anyhow::Result<Self> {
+        let mut scores = fetch_scores(beatmap_md5, scope, "FALSE", ctx.clone()).await?;
+        let mut mods_changes = Vec::new();
+        for score in &mut scores {
+            let Some(&has_touch_device) = has_touch_device.get(&score.id) else {
+                continue;
+            };
+            let old = score.mods;
+            score.mods = with_touch_device(old, has_touch_device);
+            if score.mods != old {
+                mods_changes.push(Change {
+                    score_id: score.id,
+                    old,
+                    new: score.mods,
+                });
+            }
+        }
+
+        let ranked = scores
+            .first()
+            .map_or(NO_LEADERBOARD_STATUS, |score| score.ranked);
+        let changed: Vec<BeatmapScore> = scores
+            .iter()
+            .filter(|score| {
+                mods_changes
+                    .iter()
+                    .any(|change| change.score_id == score.id)
+            })
+            .cloned()
+            .collect();
+        let (_, new_pp) = calculate(beatmap_md5, scope, changed, ctx.clone()).await?;
+        let plan = Plan {
+            mods_changes,
+            ..plan(scope, ranked, &scores, &new_pp)
+        };
+
+        let update = first_place_update(beatmap_md5, scope, plan.first_place, ctx).await?;
+        let first_place_change = match update {
+            FirstPlaceUpdate::Change(change) => Some(change),
+            FirstPlaceUpdate::Unchanged | FirstPlaceUpdate::Conflict => None,
+        };
+        Ok(Self {
+            scope,
+            beatmap_md5: beatmap_md5.to_owned(),
+            plan,
+            first_place_change,
+        })
     }
-    Ok(changed)
+
+    /// Players whose pp or best moves, so whose stats need rebuilding.
+    pub fn affected_users(&self) -> &[i32] {
+        &self.plan.affected_users
+    }
+
+    pub async fn write(&self, ctx: Arc<Context>) -> anyhow::Result<()> {
+        write_changes(
+            self.scope,
+            &self.beatmap_md5,
+            &self.plan,
+            self.first_place_change.as_ref(),
+            None,
+            ctx,
+        )
+        .await?;
+
+        for change in &self.plan.mods_changes {
+            let pp = self
+                .plan
+                .pp_changes
+                .iter()
+                .find(|pp| pp.score_id == change.score_id);
+            log::info!(
+                beatmap_md5 = self.beatmap_md5.as_str(),
+                mode = self.scope.mode,
+                rx = self.scope.rx,
+                score_id = change.score_id,
+                has_touch_device = change.new & TOUCH_DEVICE != 0,
+                old_pp = pp.map(|pp| pp.old),
+                new_pp = pp.map(|pp| pp.new);
+                "Changed whether a play has TD",
+            );
+        }
+        Ok(())
+    }
 }
 
 fn with_touch_device(mods: i32, has_touch_device: bool) -> i32 {
@@ -553,7 +617,9 @@ fn plan(scope: Scope, ranked: i32, scores: &[BeatmapScore], new_pp: &HashMap<i64
     };
 
     Plan {
+        mods_changes: Vec::new(),
         pp_changes,
+        mods: scores.iter().map(|score| (score.id, score.mods)).collect(),
         status_changes,
         first_place,
         affected_users: affected_users.into_iter().collect(),
@@ -624,7 +690,10 @@ async fn write_changes(
     change_log: Option<&ChangeLog>,
     ctx: Arc<Context>,
 ) -> anyhow::Result<()> {
-    if plan.pp_changes.is_empty() && plan.status_changes.is_empty() && first_place_change.is_none()
+    if plan.mods_changes.is_empty()
+        && plan.pp_changes.is_empty()
+        && plan.status_changes.is_empty()
+        && first_place_change.is_none()
     {
         return Ok(());
     }
@@ -633,12 +702,27 @@ async fn write_changes(
     let mut connection = ctx.database.get().await?;
     let mut transaction = connection.deref_mut().begin().await?;
 
+    for change in &plan.mods_changes {
+        sqlx::query(&format!(
+            "UPDATE {table} SET mods = ? WHERE id = ? AND mods = ?"
+        ))
+        .bind(change.new)
+        .bind(change.score_id)
+        .bind(change.old)
+        .execute(&mut transaction)
+        .await?;
+    }
+
+    // A score can get or lose TD while its pp is calculated, which then isn't the pp it should have
     for change in &plan.pp_changes {
-        sqlx::query(&format!("UPDATE {table} SET pp = ? WHERE id = ?"))
-            .bind(change.new)
-            .bind(change.score_id)
-            .execute(&mut transaction)
-            .await?;
+        sqlx::query(&format!(
+            "UPDATE {table} SET pp = ? WHERE id = ? AND mods = ?"
+        ))
+        .bind(change.new)
+        .bind(change.score_id)
+        .bind(plan.mods[&change.score_id])
+        .execute(&mut transaction)
+        .await?;
     }
 
     for change in &plan.status_changes {

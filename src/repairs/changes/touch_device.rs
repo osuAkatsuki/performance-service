@@ -10,17 +10,21 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context as _;
+use redis::aio::MultiplexedConnection;
 use redis::AsyncCommands;
 
 use super::{MAX_CHANGES_PER_CHECK, REQUESTED_PLAYERS_KEY};
 use crate::context::Context;
-use crate::deploy::beatmap::set_touch_device;
+use crate::deploy::beatmap::TouchDeviceChange;
 use crate::deploy::Scope;
 
 /// So that one beatmap can't keep the others from being corrected
 const BEATMAP_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a beatmap whose pp couldn't be calculated is left alone, most often without a `.osu` file
-const RETRY_FAILED_AFTER_SECONDS: u64 = 60 * 60;
+const RETRY_FAILED_AFTER_SECONDS: u64 = 10 * 60;
+/// The Redis set of players whose plays changed, but whose repairs weren't requested yet
+const UNREQUESTED_PLAYERS_KEY: &str =
+    "performance-service:repairs:unrequested_touch_device_players";
 
 /// A play whose TD mod isn't what it should be
 #[derive(sqlx::FromRow)]
@@ -32,6 +36,10 @@ struct WrongPlay {
 }
 
 pub async fn correct(ctx: &Arc<Context>) -> anyhow::Result<()> {
+    let mut redis = ctx.redis.get_multiplexed_async_connection().await?;
+    // Of a check that was stopped
+    request_repairs(&mut redis).await?;
+
     let mut beatmaps: BTreeMap<(i32, String), HashMap<i64, bool>> = BTreeMap::new();
     for play in wrong_plays(ctx).await? {
         beatmaps
@@ -39,33 +47,56 @@ pub async fn correct(ctx: &Arc<Context>) -> anyhow::Result<()> {
             .or_default()
             .insert(play.score_id, play.should_have_touch_device);
     }
-
-    let mut redis = ctx.redis.get_multiplexed_async_connection().await?;
     for ((rx, beatmap_md5), plays) in beatmaps {
         let failed_key = format!("performance-service:repairs:failed_touch_device:{beatmap_md5}");
         if redis.exists(&failed_key).await? {
             continue;
         }
 
-        let attempt = set_touch_device(&beatmap_md5, Scope { mode: 0, rx }, &plays, ctx.clone());
+        let attempt = correct_beatmap(&beatmap_md5, Scope { mode: 0, rx }, &plays, &mut redis, ctx);
         let result = tokio::time::timeout(BEATMAP_TIMEOUT, attempt)
             .await
             .context("took too long")
             .and_then(|result| result);
-        match result {
-            // Requested for each beatmap, so that a check that is stopped leaves no player unrepaired
-            Ok(players) if !players.is_empty() => {
-                let _: () = redis.sadd(REQUESTED_PLAYERS_KEY, players).await?;
-            }
-            Ok(_) => {}
-            Err(e) => {
-                log::error!(beatmap_md5 = beatmap_md5.as_str(), error = format!("{e:#}"); "Couldn't change whether plays have TD");
-                let _: () = redis
-                    .set_ex(&failed_key, true, RETRY_FAILED_AFTER_SECONDS)
-                    .await?;
-            }
+        if let Err(e) = result {
+            log::error!(beatmap_md5 = beatmap_md5.as_str(), error = format!("{e:#}"); "Couldn't change whether plays have TD");
+            let _: () = redis
+                .set_ex(&failed_key, true, RETRY_FAILED_AFTER_SECONDS)
+                .await?;
         }
     }
+    request_repairs(&mut redis).await
+}
+
+async fn correct_beatmap(
+    beatmap_md5: &str,
+    scope: Scope,
+    has_touch_device: &HashMap<i64, bool>,
+    redis: &mut MultiplexedConnection,
+    ctx: &Arc<Context>,
+) -> anyhow::Result<()> {
+    let change = TouchDeviceChange::plan(beatmap_md5, scope, has_touch_device, ctx.clone()).await?;
+    // Before the write: afterwards, nothing would tell that these players still need a repair
+    if !change.affected_users().is_empty() {
+        let _: () = redis
+            .sadd(UNREQUESTED_PLAYERS_KEY, change.affected_users())
+            .await?;
+    }
+    change.write(ctx.clone()).await
+}
+
+/// Asks for the repairs of all players whose plays changed, for their stats. One repair each is enough,
+/// however many of their beatmaps did.
+async fn request_repairs(redis: &mut MultiplexedConnection) -> anyhow::Result<()> {
+    let _: () = redis::pipe()
+        .atomic()
+        .sunionstore(
+            REQUESTED_PLAYERS_KEY,
+            &[REQUESTED_PLAYERS_KEY, UNREQUESTED_PLAYERS_KEY],
+        )
+        .del(UNREQUESTED_PLAYERS_KEY)
+        .query_async(redis)
+        .await?;
     Ok(())
 }
 

@@ -126,7 +126,7 @@ A job that fails three times moves to the queue `repairs_error`, with the error 
 
 osu! doesn't always give plays TD that were made on a touchscreen. nachalo-konca records which ones look like it, and staff say in Discord whether they are. A play in `touch_detections` should have TD if staff said that it was touch. If they said nothing about the play, it should have TD if they confirmed its player in `touch_players`.
 
-The processor makes the plays match that, in both directions, so undoing an answer gives a play its old mods and pp back. TD that osu! gave itself is never removed, since those plays aren't in `touch_detections`. The log says `Changed whether a play has TD`, with the pp before and after. When a play's pp can't be calculated, all plays on that beatmap are left as they are for an hour.
+The processor makes the plays match that, in both directions, so undoing an answer gives a play its old mods back, and the pp it has with them, even if that reaches the cap for automatic restrictions. TD that osu! gave itself is never removed, since those plays aren't in `touch_detections`. The log says `Changed whether a play has TD`, with the pp before and after. When a play's pp can't be calculated, all plays on that beatmap are left as they are for 10 minutes.
 
 ## PP of beatmaps
 
