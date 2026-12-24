@@ -6,6 +6,7 @@ use std::ops::DerefMut;
 use std::sync::Arc;
 
 use anyhow::anyhow;
+use sqlx::mysql::MySqlQueryResult;
 use sqlx::Connection;
 use vanilla_pp::model::hit_object::HitObjectKind;
 
@@ -295,36 +296,24 @@ impl TouchDeviceChange {
         has_touch_device: &HashMap<i64, bool>,
         ctx: Arc<Context>,
     ) -> anyhow::Result<Self> {
-        let mut scores = fetch_scores(beatmap_md5, scope, "FALSE", ctx.clone()).await?;
-        let mut mods_changes = Vec::new();
-        for score in &mut scores {
-            let Some(&has_touch_device) = has_touch_device.get(&score.id) else {
-                continue;
-            };
-            let old = score.mods;
-            score.mods = with_touch_device(old, has_touch_device);
-            if score.mods != old {
-                mods_changes.push(Change {
-                    score_id: score.id,
-                    old,
-                    new: score.mods,
-                });
-            }
-        }
+        let mut changed = fetch_scores(beatmap_md5, scope, "FALSE", ctx.clone()).await?;
+        changed.retain_mut(|score| {
+            has_touch_device
+                .get(&score.id)
+                .is_some_and(|&has| set_touch_device(score, has).is_some())
+        });
+        let (_, new_pp) = calculate(beatmap_md5, scope, changed, ctx.clone()).await?;
 
+        // Read again, for what was submitted while the beatmap's file was downloaded
+        let mut scores = fetch_scores(beatmap_md5, scope, "FALSE", ctx.clone()).await?;
+        let mods_changes = scores
+            .iter_mut()
+            .filter(|score| new_pp.contains_key(&score.id))
+            .filter_map(|score| set_touch_device(score, has_touch_device[&score.id]))
+            .collect();
         let ranked = scores
             .first()
             .map_or(NO_LEADERBOARD_STATUS, |score| score.ranked);
-        let changed: Vec<BeatmapScore> = scores
-            .iter()
-            .filter(|score| {
-                mods_changes
-                    .iter()
-                    .any(|change| change.score_id == score.id)
-            })
-            .cloned()
-            .collect();
-        let (_, new_pp) = calculate(beatmap_md5, scope, changed, ctx.clone()).await?;
         let plan = Plan {
             mods_changes,
             ..plan(scope, ranked, &scores, &new_pp)
@@ -378,6 +367,17 @@ impl TouchDeviceChange {
         }
         Ok(())
     }
+}
+
+/// Returns None if the score's mods are right already.
+fn set_touch_device(score: &mut BeatmapScore, has_touch_device: bool) -> Option<Change<i32>> {
+    let old = score.mods;
+    score.mods = with_touch_device(old, has_touch_device);
+    (score.mods != old).then_some(Change {
+        score_id: score.id,
+        old,
+        new: score.mods,
+    })
 }
 
 fn with_touch_device(mods: i32, has_touch_device: bool) -> i32 {
@@ -703,7 +703,7 @@ async fn write_changes(
     let mut transaction = connection.deref_mut().begin().await?;
 
     for change in &plan.mods_changes {
-        sqlx::query(&format!(
+        let update = sqlx::query(&format!(
             "UPDATE {table} SET mods = ? WHERE id = ? AND mods = ?"
         ))
         .bind(change.new)
@@ -711,11 +711,11 @@ async fn write_changes(
         .bind(change.old)
         .execute(&mut transaction)
         .await?;
+        ensure_unchanged(change.score_id, &update)?;
     }
 
-    // A score can get or lose TD while its pp is calculated, which then isn't the pp it should have
     for change in &plan.pp_changes {
-        sqlx::query(&format!(
+        let update = sqlx::query(&format!(
             "UPDATE {table} SET pp = ? WHERE id = ? AND mods = ?"
         ))
         .bind(change.new)
@@ -723,6 +723,7 @@ async fn write_changes(
         .bind(plan.mods[&change.score_id])
         .execute(&mut transaction)
         .await?;
+        ensure_unchanged(change.score_id, &update)?;
     }
 
     for change in &plan.status_changes {
@@ -785,6 +786,16 @@ async fn write_changes(
             .await?;
     }
     transaction.commit().await?;
+    Ok(())
+}
+
+/// A score can get or lose TD, or be removed, while its pp is calculated. The bests and the first place were
+/// chosen by that pp, so then none of the beatmap's changes are right.
+fn ensure_unchanged(score_id: i64, update: &MySqlQueryResult) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        update.rows_affected() > 0,
+        "score {score_id} changed while its pp was calculated"
+    );
     Ok(())
 }
 

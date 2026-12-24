@@ -13,10 +13,11 @@ use anyhow::Context as _;
 use redis::aio::MultiplexedConnection;
 use redis::AsyncCommands;
 
-use super::{MAX_CHANGES_PER_CHECK, REQUESTED_PLAYERS_KEY};
+use super::{beatmap_jobs, queue, MAX_CHANGES_PER_CHECK, REQUESTED_PLAYERS_KEY};
 use crate::context::Context;
 use crate::deploy::beatmap::TouchDeviceChange;
-use crate::deploy::Scope;
+use crate::deploy::{unix_time, Scope, RACE_MARGIN_SECONDS};
+use crate::repairs::outdated_beatmaps::newest_pass_on_beatmap;
 
 /// So that one beatmap can't keep the others from being corrected
 const BEATMAP_TIMEOUT: Duration = Duration::from_secs(60);
@@ -75,6 +76,7 @@ async fn correct_beatmap(
     redis: &mut MultiplexedConnection,
     ctx: &Arc<Context>,
 ) -> anyhow::Result<()> {
+    let started = unix_time()?;
     let change = TouchDeviceChange::plan(beatmap_md5, scope, has_touch_device, ctx.clone()).await?;
     // Before the write: afterwards, nothing would tell that these players still need a repair
     if !change.affected_users().is_empty() {
@@ -82,7 +84,27 @@ async fn correct_beatmap(
             .sadd(UNREQUESTED_PLAYERS_KEY, change.affected_users())
             .await?;
     }
-    change.write(ctx.clone()).await
+    change.write(ctx.clone()).await?;
+
+    // A submission meanwhile may have set a best or first place that the write overwrote
+    let raced = newest_pass_on_beatmap(
+        beatmap_md5,
+        scope,
+        started - RACE_MARGIN_SECONDS,
+        ctx.clone(),
+    )
+    .await?;
+    match raced {
+        Some(_) => {
+            queue(
+                ctx,
+                "submission during a TD change",
+                beatmap_jobs(vec![beatmap_md5.to_owned()]),
+            )
+            .await
+        }
+        None => Ok(()),
+    }
 }
 
 /// Asks for the repairs of all players whose plays changed, for their stats. One repair each is enough,
