@@ -123,12 +123,12 @@ A job that fails three times moves to the queue `repairs_error`, with the error 
 
 ## PP of beatmaps
 
-For the website's beatmap search, the `processor` component keeps `beatmap_pp` up to date: what a play without misses and with 98% accuracy gives on each ranked and approved beatmap, for each playstyle and with no mods, HR, DT and HDDT. Loved beatmaps only have their stars. The table is defined in [mysql-database](https://github.com/osuAkatsuki/mysql-database).
+For the website's beatmap search, the `processor` component keeps `beatmap_pp` up to date: what a play without misses and with 98% accuracy gives on each ranked and approved beatmap, for each playstyle and with every combination of EZ, HD, HR, DT and HT. Loved beatmaps only have their stars. The table is defined in [mysql-database](https://github.com/osuAkatsuki/mysql-database).
 
 | What | When |
 |------|------|
 | Beatmaps that are new, were updated, or became ranked or loved | Every 10 minutes, 50,000 at most, and the most played ones first |
-| All beatmaps, after a formula changed | The same way, which takes a few hours. Count up `FORMULA_VERSION` in `src/beatmap_pp/calculation.rs` with the change; a test fails until then |
+| All beatmaps, after a formula or the mods changed | The same way, which takes a few hours. Count up `FORMULA_VERSION` in `src/beatmap_pp/calculation.rs` with the change; a test fails until then |
 | Beatmaps whose `.osu` file is missing | Again after a day |
 | How many players farm each beatmap, and with which mods | Every 3 hours, from the 50 best plays of up to 1,000 active players in each mode |
 
