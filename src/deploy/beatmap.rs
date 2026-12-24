@@ -17,6 +17,7 @@ use crate::usecases::vanilla_performance as vanilla;
 
 /// `beatmaps.ranked` of a pending beatmap, which stands in for one that no longer exists
 const NO_LEADERBOARD_STATUS: i32 = 0;
+const TOUCH_DEVICE: i32 = 1 << 2;
 
 #[derive(Clone, sqlx::FromRow)]
 pub struct BeatmapScore {
@@ -237,20 +238,7 @@ pub async fn retry_zero_pp(
 ) -> anyhow::Result<BTreeSet<i32>> {
     let mut without_pp = fetch_scores(beatmap_md5, scope, "s.pp = 0", ctx.clone()).await?;
     without_pp.retain(|score| score.selected);
-    let Some(score) = without_pp.first() else {
-        return Ok(BTreeSet::new());
-    };
-    let bytes = OsuFiles::new(None)
-        .read(score.beatmap_id, beatmap_md5, ctx.clone())
-        .await?;
-
-    // On a thread of its own, so that a slow calculation blocks nothing and a panic is an error
-    let calculation = tokio::task::spawn_blocking(move || {
-        check_calculable(&bytes)?;
-        let new_pp = new_pp(scope, &bytes, &without_pp.iter().collect::<Vec<_>>())?;
-        anyhow::Ok((without_pp, new_pp))
-    });
-    let (without_pp, new_pp) = calculation.await??;
+    let (without_pp, new_pp) = calculate(beatmap_md5, scope, without_pp, ctx.clone()).await?;
 
     let mut gained = BTreeSet::new();
     for score in &without_pp {
@@ -279,6 +267,84 @@ pub async fn retry_zero_pp(
         gained.insert(score.user_id);
     }
     Ok(gained)
+}
+
+/// Adds the TD mod to plays, or removes it, and stores the pp they have that way. Returns whose plays
+/// changed. Their bests, first places and stats are left for a repair of these players.
+///
+/// Nobody is restricted for the pp a play gets back without TD: staff decided that it isn't touch.
+pub async fn set_touch_device(
+    beatmap_md5: &str,
+    scope: Scope,
+    has_touch_device: &HashMap<i64, bool>,
+    ctx: Arc<Context>,
+) -> anyhow::Result<BTreeSet<i32>> {
+    let mut scores = fetch_scores(beatmap_md5, scope, "FALSE", ctx.clone()).await?;
+    scores.retain_mut(|score| {
+        let Some(&has_touch_device) = has_touch_device.get(&score.id) else {
+            return false;
+        };
+        let old_mods = score.mods;
+        score.mods = with_touch_device(old_mods, has_touch_device);
+        score.mods != old_mods
+    });
+    let (scores, new_pp) = calculate(beatmap_md5, scope, scores, ctx.clone()).await?;
+
+    let mut changed = BTreeSet::new();
+    for score in &scores {
+        let pp = new_pp[&score.id];
+        let table = scope.scores_table();
+        sqlx::query(&format!("UPDATE {table} SET mods = ?, pp = ? WHERE id = ?"))
+            .bind(score.mods)
+            .bind(pp)
+            .bind(score.id)
+            .execute(ctx.database.get().await?.deref_mut())
+            .await?;
+        log::info!(
+            beatmap_md5 = beatmap_md5,
+            mode = scope.mode,
+            rx = scope.rx,
+            score_id = score.id,
+            user_id = score.user_id,
+            has_touch_device = has_touch_device[&score.id],
+            old_pp = score.pp,
+            new_pp = pp;
+            "Changed whether a play has TD",
+        );
+        changed.insert(score.user_id);
+    }
+    Ok(changed)
+}
+
+fn with_touch_device(mods: i32, has_touch_device: bool) -> i32 {
+    if has_touch_device {
+        mods | TOUCH_DEVICE
+    } else {
+        mods & !TOUCH_DEVICE
+    }
+}
+
+/// The pp of these scores, which are all on this beatmap, with the mods they have here.
+async fn calculate(
+    beatmap_md5: &str,
+    scope: Scope,
+    scores: Vec<BeatmapScore>,
+    ctx: Arc<Context>,
+) -> anyhow::Result<(Vec<BeatmapScore>, HashMap<i64, f32>)> {
+    let Some(score) = scores.first() else {
+        return Ok((scores, HashMap::new()));
+    };
+    let bytes = OsuFiles::new(None)
+        .read(score.beatmap_id, beatmap_md5, ctx)
+        .await?;
+
+    // On a thread of its own, so that a slow calculation blocks nothing and a panic is an error
+    let calculation = tokio::task::spawn_blocking(move || {
+        check_calculable(&bytes)?;
+        let new_pp = new_pp(scope, &bytes, &scores.iter().collect::<Vec<_>>())?;
+        anyhow::Ok((scores, new_pp))
+    });
+    calculation.await?
 }
 
 /// Rejects beatmaps that would take too long to calculate. A thread that calculates can't be stopped,
@@ -917,6 +983,16 @@ mod tests {
 
         assert_eq!(plan.first_place, None);
         assert!(plan.status_changes.is_empty() && plan.affected_users.is_empty());
+    }
+
+    #[test]
+    fn touch_device_leaves_the_other_mods() {
+        const HIDDEN_DOUBLE_TIME: i32 = 8 | 64;
+
+        let marked = with_touch_device(HIDDEN_DOUBLE_TIME, true);
+        assert_eq!(marked, HIDDEN_DOUBLE_TIME | 4);
+        assert_eq!(with_touch_device(marked, true), marked);
+        assert_eq!(with_touch_device(marked, false), HIDDEN_DOUBLE_TIME);
     }
 
     #[test]
