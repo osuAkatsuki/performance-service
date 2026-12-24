@@ -38,6 +38,9 @@ pub struct CalculateResponse {
     pub ar: f32,
     pub od: f32,
     pub max_combo: i32,
+    /// The play's real total score, since osu! sends it wrapped to 32 bits: see `usecases::total_score`. Only for
+    /// vanilla plays with their own hit counts.
+    pub total_score: Option<i64>,
 }
 
 fn round(x: f32, decimals: u32) -> f32 {
@@ -95,6 +98,7 @@ fn relax_response(
         ar: result.difficulty.ar as f32,
         od: result.difficulty.od as f32,
         max_combo: result.difficulty.max_combo as i32,
+        total_score: None,
     })
 }
 
@@ -165,6 +169,7 @@ fn relax_or_autopilot_response(
             ar: result.difficulty.ar as f32,
             od: result.difficulty.od as f32,
             max_combo: result.difficulty.max_combo as i32,
+            total_score: None,
         },
         PerformanceAttributes::Taiko(result) => CalculateResponse {
             stars,
@@ -172,6 +177,7 @@ fn relax_or_autopilot_response(
             ar: 0.0,
             od: 0.0,
             max_combo: result.difficulty.max_combo as i32,
+            total_score: None,
         },
         PerformanceAttributes::Catch(result) => CalculateResponse {
             stars,
@@ -179,6 +185,7 @@ fn relax_or_autopilot_response(
             ar: 0.0,
             od: 0.0,
             max_combo: result.difficulty.max_combo() as i32,
+            total_score: None,
         },
         PerformanceAttributes::Mania(result) => CalculateResponse {
             stars,
@@ -186,6 +193,7 @@ fn relax_or_autopilot_response(
             ar: 0.0,
             od: 0.0,
             max_combo: result.difficulty.max_combo as i32,
+            total_score: None,
         },
     })
 }
@@ -208,6 +216,11 @@ fn vanilla_response(
 ) -> anyhow::Result<CalculateResponse> {
     let beatmap = vanilla_pp::Beatmap::from_bytes(beatmap_bytes)?;
     let difficulty = vanilla_performance::difficulty(&beatmap, play_mode, play.mods)?;
+    let total_score = play.real_total_score(&difficulty);
+    let play = match total_score {
+        Some(real) => &play.with_total_score(real),
+        None => play,
+    };
     let result = vanilla_performance::performance(difficulty, play);
 
     let (ar, od) = match &result {
@@ -228,6 +241,7 @@ fn vanilla_response(
         ar,
         od,
         max_combo: result.max_combo() as i32,
+        total_score,
     })
 }
 
@@ -242,7 +256,7 @@ impl CalculateRequest {
                 n50: self.count_50? as u32,
                 n_geki: self.count_geki? as u32,
                 n_katu: self.count_katu? as u32,
-                total_score: self.total_score?.min(u32::MAX.into()) as u32,
+                total_score: self.total_score?,
             })
         };
         let accuracy = || Some(PlayResult::Accuracy(self.accuracy? as f64));

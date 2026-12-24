@@ -667,7 +667,7 @@ fn new_pp(
                             n50: hits.count_50,
                             n_geki: hits.count_geki,
                             n_katu: hits.count_katu,
-                            total_score: score.total_score.clamp(0, u32::MAX.into()) as u32,
+                            total_score: score.total_score,
                         },
                     };
                     let result = vanilla::performance(difficulty.clone(), &play);
