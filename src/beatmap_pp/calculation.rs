@@ -10,15 +10,15 @@ use futures::StreamExt;
 use reqwest::StatusCode;
 use sqlx::{Connection, QueryBuilder};
 
-use super::{MANIA_MODS, MODS};
+use super::searchable_mods;
 use crate::api::routes::calculate::{full_combo, AP, RX};
 use crate::context::Context;
 use crate::deploy::Scope;
 use crate::usecases::beatmaps::{fetch_beatmap_osu_file_without_osu, md5_hex, read_local_osu_file};
 
-/// Everything is calculated again when this changes. Count it up when a formula that players get pp
-/// with changes, which `the_formulas_are_those_of_this_version` notices.
-const FORMULA_VERSION: i16 = 1;
+/// Everything is calculated again when this changes. Count it up when `searchable_mods` changes, or a
+/// formula that players get pp with, which `the_formulas_are_those_of_this_version` notices.
+const FORMULA_VERSION: i16 = 2;
 /// A good play that isn't rare: the accuracy that the website says the pp is for.
 const ACCURACY: f32 = 98.0;
 /// All 320,000 take a few runs when most files are in the local folder.
@@ -178,11 +178,7 @@ fn good_plays(file: &[u8], mode: i32, is_loved: bool) -> anyhow::Result<Vec<Good
             1 => RX,
             _ => AP,
         };
-        for &mods in if mode == 3 {
-            &MANIA_MODS[..]
-        } else {
-            &MODS[..]
-        } {
+        for mods in searchable_mods(mode) {
             let result = full_combo(file, mode, mods | playstyle, ACCURACY)?;
             plays.push(GoodPlay {
                 rx,
@@ -299,7 +295,7 @@ fn with_farmed(plays: &[GoodPlay], farmed: &[Farmed]) -> Vec<(GoodPlay, Farmed)>
 
 #[cfg(test)]
 mod tests {
-    use super::super::{DT, HD, HR};
+    use super::super::{DT, EZ, HD, HR, HT};
     use super::*;
 
     /// A small osu!standard map written for tests: streams, jumps, sliders and a spinner.
@@ -309,38 +305,46 @@ mod tests {
     /// here. Without that, the search keeps showing the old pp.
     #[test]
     fn the_formulas_are_those_of_this_version() {
+        let some_mods = [0, HR, DT, HD | DT, EZ | HD, HT];
         let pp = |mode| -> Vec<f32> {
-            good_plays(SYNTHETIC_MAP, mode, false)
-                .unwrap()
-                .into_iter()
+            let plays = good_plays(SYNTHETIC_MAP, mode, false).unwrap();
+            playstyles(mode)
+                .flat_map(|rx| some_mods.map(|mods| (rx, mods)))
+                .filter_map(|wanted| plays.iter().find(|play| (play.rx, play.mods) == wanted))
                 .map(|play| play.pp.unwrap())
                 .collect()
         };
-        assert_eq!(FORMULA_VERSION, 1);
-        // Vanilla, relax and autopilot, each with none, HR, DT and HDDT
+        assert_eq!(FORMULA_VERSION, 2);
+        // Vanilla, relax and autopilot, each with `some_mods`
         assert_eq!(
             pp(0),
             [
-                448.12, 538.68, 1262.18, 1277.73, 238.04, 332.28, 631.0, 655.12, 74.76, 110.31,
-                210.8, 225.49
+                448.12, 538.68, 1262.18, 1277.73, 403.01, 208.9, 238.04, 332.28, 631.0, 655.12,
+                219.93, 118.3, 74.76, 110.31, 210.8, 225.49, 58.45, 36.39
             ]
         );
         assert_eq!(
             pp(1),
-            [97.69, 181.83, 208.34, 209.71, 90.49, 126.3, 181.18, 182.89]
+            [
+                97.69, 181.83, 208.34, 209.71, 42.42, 50.01, 90.49, 126.3, 181.18, 182.89, 51.79,
+                54.84
+            ]
         );
         assert_eq!(
             pp(2),
-            [135.76, 180.96, 268.72, 278.58, 143.19, 190.56, 283.71, 294.11]
+            [
+                135.76, 180.96, 268.72, 278.58, 164.18, 94.45, 143.19, 190.56, 283.71, 294.11,
+                173.5, 99.68
+            ]
         );
-        // None and DT
-        assert_eq!(pp(3), [87.44, 133.96]);
+        // None, DT and HT
+        assert_eq!(pp(3), [87.44, 133.96, 65.61]);
     }
 
     #[test]
     fn loved_beatmaps_have_stars_but_no_pp() {
         let plays = good_plays(SYNTHETIC_MAP, 0, true).unwrap();
-        assert_eq!(plays.len(), 12);
+        assert_eq!(plays.len(), 54);
         assert!(plays
             .iter()
             .all(|play| play.pp.is_none() && play.stars.is_some()));

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use anyhow::Context as _;
 use sqlx::Connection;
 
-use super::{DT, EZ, FL, HD, HR, HT};
+use super::{searchable_mods, DT, EZ, FL, HD, HR, HT};
 use crate::context::Context;
 use crate::deploy::Scope;
 
@@ -98,16 +98,12 @@ async fn best_plays(user_id: i32, scope: Scope, ctx: &Context) -> anyhow::Result
     Ok(plays)
 }
 
-/// Which of the mods that somebody can look for a play counts for, if any. Those that don't change
-/// how difficult a beatmap is are ignored: HD is with anything but DT, and HD and HR are in mania.
+/// Which of the mods that somebody can look for a play counts for, if any. Those that change nothing
+/// about the pp are ignored, as HD and HR do in mania.
 fn mods_to_look_for(mode: i32, mods: i32) -> Option<i32> {
     let ignored = if mode == 3 { HD | HR } else { 0 };
-    match mods & (EZ | HD | HR | DT | HT | FL) & !ignored {
-        0 | HD => Some(0),
-        m if m & !HD == HR => Some(HR),
-        m if m & !HD == DT => Some(m),
-        _ => None,
-    }
+    let mods = mods & (EZ | HD | HR | DT | HT | FL) & !ignored;
+    searchable_mods(mode).contains(&mods).then_some(mods)
 }
 
 /// Returns how many rows changed.
@@ -209,21 +205,19 @@ mod tests {
         const NC: i32 = 1 << 9;
         for (mods, wanted) in [
             (0, Some(0)),
-            (HD, Some(0)),
+            (HD, Some(HD)),
             (NF | SD | RX, Some(0)),
             (HR, Some(HR)),
-            (HD | HR, Some(HR)),
+            (HD | HR, Some(HD | HR)),
             (DT, Some(DT)),
             (HD | DT | NC, Some(HD | DT)),
-            (HR | DT, None),
-            (HD | HR | DT, None),
-            (EZ, None),
-            (HT, None),
+            (HD | HR | DT, Some(HD | HR | DT)),
+            (EZ | HT, Some(EZ | HT)),
             (HD | FL, None),
         ] {
             assert_eq!(mods_to_look_for(0, mods), wanted, "mods {mods}");
         }
-        for (mods, wanted) in [(HR, 0), (HD | DT, DT), (HR | DT, DT)] {
+        for (mods, wanted) in [(HR, 0), (HD | DT, DT), (HR | DT, DT), (HT, HT)] {
             assert_eq!(
                 mods_to_look_for(3, mods),
                 Some(wanted),
