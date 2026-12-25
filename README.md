@@ -86,9 +86,9 @@ APP_COMPONENT=deploy cargo run --release
 
 ## Repairs
 
-What is derived from scores goes out of date when something other than a submission changes the scores, their player or their beatmap. A repair makes it right again: each player's best score on a beatmap, the beatmap's first place, and the player's pp, accuracy, ranked score, grade counts and place on the leaderboards. It doesn't calculate pp, except for recent plays that have none.
+What is derived from scores goes out of date when something other than a submission changes the scores, their player or their beatmap. A repair makes it right again: each player's best score on a beatmap, the beatmap's first place, and the player's pp, accuracy, ranked score, grade counts and place on the leaderboards. It doesn't calculate pp, except for recent plays that have none and for plays that get or lose TD.
 
-The `processor` component runs repairs one at a time from the durable RabbitMQ queue `repairs`. It finds most of what to repair itself. For the first two rows below, it compares the database with its last check, which it keeps in Redis:
+The `processor` component runs repairs one at a time from the durable RabbitMQ queue `repairs`. It finds most of what to repair itself. For restrictions and beatmap statuses, it compares the database with its last check, which it keeps in Redis:
 
 | What changed | How it notices | Checked every |
 |--------------|----------------|---------------|
@@ -96,6 +96,7 @@ The `processor` component runs repairs one at a time from the durable RabbitMQ q
 | A beatmap started or stopped being ranked, approved, loved or qualified | `beatmaps.ranked` | minute |
 | A beatmap was updated or deleted | First places whose md5 no beatmap has | 10 minutes |
 | A player's scores were removed, or another one was made their best | The service that did it asks | 10 seconds |
+| Staff said whether a play was made on a touchscreen, or who plays on one | The TD mod of plays in `touch_detections`. It corrects the mod and the pp | 10 seconds |
 | A play from the last 7 days got 0 pp because it couldn't be calculated | Calculates the plays with 0 pp on that beatmap again | 6 hours |
 | Anything else | A player's bests, first places or stats don't match their scores | week, a few players each minute |
 
@@ -120,6 +121,12 @@ The queue holds these jobs, as JSON:
 Player jobs go ahead of the others. A job reads the data as it is when it runs, so queueing one twice, or for a change that was undone, does no harm.
 
 A job that fails three times moves to the queue `repairs_error`, with the error in the processor's log.
+
+### Touch device
+
+osu! doesn't always give plays TD that were made on a touchscreen. nachalo-konca records which ones look like it, and staff say in Discord whether they are. A play in `touch_detections` should have TD if staff said that it was touch. If they said nothing about the play, it should have TD if they confirmed its player in `touch_players`.
+
+The processor makes the plays match that, in both directions, so undoing an answer gives a play its old mods back, and the pp it has with them, even if that reaches the cap for automatic restrictions. TD that osu! gave itself is never removed, since those plays aren't in `touch_detections`. The log says `Changed whether a play has TD`, with the pp before and after. When a play's pp can't be calculated, all plays on that beatmap are left as they are for 10 minutes.
 
 ## PP of beatmaps
 

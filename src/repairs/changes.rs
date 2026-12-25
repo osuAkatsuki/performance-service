@@ -5,11 +5,14 @@
 //! made while nothing was checking. Services only have to ask for repairs of players whose scores
 //! they changed, which leaves nothing to compare.
 //!
+//! Another check changes scores itself: whether they have the TD mod, and with it their pp.
+//!
 //! Two checks know of no change. One goes through all players, a few at a time, for anything that
 //! went wrong without the others noticing. The other corrects the leaderboards itself.
 
 mod id_set;
 mod seen_ids;
+mod touch_device;
 mod zero_pp;
 
 use std::ops::DerefMut;
@@ -29,6 +32,7 @@ use crate::periodic::repeat;
 const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
 /// The player with the most scores takes almost a minute alone
 const PLAYERS_CHECK_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const TOUCH_DEVICE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// Around 900 beatmaps take 8 minutes, mostly to fetch their files
 const PP_RETRY_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// How many changes one check handles, so that it finishes in time. The next ones handle the rest.
@@ -56,6 +60,9 @@ pub async fn watch(ctx: Arc<Context>) {
         repeat("requests", seconds(10), CHECK_TIMEOUT, || check_requests(
             &ctx
         )),
+        repeat("touch device", seconds(10), TOUCH_DEVICE_TIMEOUT, || {
+            touch_device::correct(&ctx)
+        }),
         repeat("beatmap statuses", seconds(60), CHECK_TIMEOUT, || {
             check_statuses(&ctx)
         }),

@@ -6,6 +6,7 @@ use std::ops::DerefMut;
 use std::sync::Arc;
 
 use anyhow::anyhow;
+use sqlx::mysql::MySqlQueryResult;
 use sqlx::Connection;
 use vanilla_pp::model::hit_object::HitObjectKind;
 
@@ -17,6 +18,7 @@ use crate::usecases::vanilla_performance as vanilla;
 
 /// `beatmaps.ranked` of a pending beatmap, which stands in for one that no longer exists
 const NO_LEADERBOARD_STATUS: i32 = 0;
+const TOUCH_DEVICE: i32 = 1 << 2;
 
 #[derive(Clone, sqlx::FromRow)]
 pub struct BeatmapScore {
@@ -107,7 +109,10 @@ pub struct FirstPlace {
 /// What a beatmap's stored scores should become, decided from its scores alone.
 #[derive(Debug)]
 struct Plan {
+    mods_changes: Vec<Change<i32>>,
     pp_changes: Vec<Change<f32>>,
+    /// The mods of each score, as its pp was calculated with
+    mods: HashMap<i64, i32>,
     status_changes: Vec<Change<i32>>,
     /// Who should hold the first place: nobody on a beatmap without leaderboards
     first_place: Option<FirstPlace>,
@@ -237,20 +242,7 @@ pub async fn retry_zero_pp(
 ) -> anyhow::Result<BTreeSet<i32>> {
     let mut without_pp = fetch_scores(beatmap_md5, scope, "s.pp = 0", ctx.clone()).await?;
     without_pp.retain(|score| score.selected);
-    let Some(score) = without_pp.first() else {
-        return Ok(BTreeSet::new());
-    };
-    let bytes = OsuFiles::new(None)
-        .read(score.beatmap_id, beatmap_md5, ctx.clone())
-        .await?;
-
-    // On a thread of its own, so that a slow calculation blocks nothing and a panic is an error
-    let calculation = tokio::task::spawn_blocking(move || {
-        check_calculable(&bytes)?;
-        let new_pp = new_pp(scope, &bytes, &without_pp.iter().collect::<Vec<_>>())?;
-        anyhow::Ok((without_pp, new_pp))
-    });
-    let (without_pp, new_pp) = calculation.await??;
+    let (without_pp, new_pp) = calculate(beatmap_md5, scope, without_pp, ctx.clone()).await?;
 
     let mut gained = BTreeSet::new();
     for score in &without_pp {
@@ -271,14 +263,152 @@ pub async fn retry_zero_pp(
             continue;
         }
         let table = scope.scores_table();
-        sqlx::query(&format!("UPDATE {table} SET pp = ? WHERE id = ?"))
-            .bind(pp)
-            .bind(score.id)
-            .execute(ctx.database.get().await?.deref_mut())
-            .await?;
-        gained.insert(score.user_id);
+        // It can get or lose TD while its pp is calculated, which then isn't the pp it should have
+        let update = sqlx::query(&format!(
+            "UPDATE {table} SET pp = ? WHERE id = ? AND mods = ?"
+        ))
+        .bind(pp)
+        .bind(score.id)
+        .bind(score.mods)
+        .execute(ctx.database.get().await?.deref_mut())
+        .await?;
+        if update.rows_affected() > 0 {
+            gained.insert(score.user_id);
+        }
     }
     Ok(gained)
+}
+
+/// The plays of a beatmap that get or lose the TD mod, with everything that changes on the beatmap: their
+/// pp, and with it their players' bests and the first place.
+pub struct TouchDeviceChange {
+    scope: Scope,
+    beatmap_md5: String,
+    plan: Plan,
+    first_place_change: Option<FirstPlaceChange>,
+}
+
+impl TouchDeviceChange {
+    /// `has_touch_device` says for some of the beatmap's plays whether they should have the mod.
+    pub async fn plan(
+        beatmap_md5: &str,
+        scope: Scope,
+        has_touch_device: &HashMap<i64, bool>,
+        ctx: Arc<Context>,
+    ) -> anyhow::Result<Self> {
+        let mut changed = fetch_scores(beatmap_md5, scope, "FALSE", ctx.clone()).await?;
+        changed.retain_mut(|score| {
+            has_touch_device
+                .get(&score.id)
+                .is_some_and(|&has| set_touch_device(score, has).is_some())
+        });
+        let (_, new_pp) = calculate(beatmap_md5, scope, changed, ctx.clone()).await?;
+
+        // Read again, for what was submitted while the beatmap's file was downloaded
+        let mut scores = fetch_scores(beatmap_md5, scope, "FALSE", ctx.clone()).await?;
+        let mods_changes = scores
+            .iter_mut()
+            .filter(|score| new_pp.contains_key(&score.id))
+            .filter_map(|score| set_touch_device(score, has_touch_device[&score.id]))
+            .collect();
+        let ranked = scores
+            .first()
+            .map_or(NO_LEADERBOARD_STATUS, |score| score.ranked);
+        let plan = Plan {
+            mods_changes,
+            ..plan(scope, ranked, &scores, &new_pp)
+        };
+
+        let update = first_place_update(beatmap_md5, scope, plan.first_place, ctx).await?;
+        let first_place_change = match update {
+            FirstPlaceUpdate::Change(change) => Some(change),
+            FirstPlaceUpdate::Unchanged | FirstPlaceUpdate::Conflict => None,
+        };
+        Ok(Self {
+            scope,
+            beatmap_md5: beatmap_md5.to_owned(),
+            plan,
+            first_place_change,
+        })
+    }
+
+    /// Players whose pp or best moves, so whose stats need rebuilding.
+    pub fn affected_users(&self) -> &[i32] {
+        &self.plan.affected_users
+    }
+
+    pub async fn write(&self, ctx: Arc<Context>) -> anyhow::Result<()> {
+        write_changes(
+            self.scope,
+            &self.beatmap_md5,
+            &self.plan,
+            self.first_place_change.as_ref(),
+            None,
+            ctx,
+        )
+        .await?;
+
+        for change in &self.plan.mods_changes {
+            let pp = self
+                .plan
+                .pp_changes
+                .iter()
+                .find(|pp| pp.score_id == change.score_id);
+            log::info!(
+                beatmap_md5 = self.beatmap_md5.as_str(),
+                mode = self.scope.mode,
+                rx = self.scope.rx,
+                score_id = change.score_id,
+                has_touch_device = change.new & TOUCH_DEVICE != 0,
+                old_pp = pp.map(|pp| pp.old),
+                new_pp = pp.map(|pp| pp.new);
+                "Changed whether a play has TD",
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Returns None if the score's mods are right already.
+fn set_touch_device(score: &mut BeatmapScore, has_touch_device: bool) -> Option<Change<i32>> {
+    let old = score.mods;
+    score.mods = with_touch_device(old, has_touch_device);
+    (score.mods != old).then_some(Change {
+        score_id: score.id,
+        old,
+        new: score.mods,
+    })
+}
+
+fn with_touch_device(mods: i32, has_touch_device: bool) -> i32 {
+    if has_touch_device {
+        mods | TOUCH_DEVICE
+    } else {
+        mods & !TOUCH_DEVICE
+    }
+}
+
+/// The pp of these scores, which are all on this beatmap, with the mods they have here.
+async fn calculate(
+    beatmap_md5: &str,
+    scope: Scope,
+    scores: Vec<BeatmapScore>,
+    ctx: Arc<Context>,
+) -> anyhow::Result<(Vec<BeatmapScore>, HashMap<i64, f32>)> {
+    let Some(score) = scores.first() else {
+        return Ok((scores, HashMap::new()));
+    };
+    let bytes = OsuFiles::new(None)
+        .read(score.beatmap_id, beatmap_md5, ctx)
+        .await?;
+
+    // On a thread of its own, so that a slow calculation blocks nothing and a panic is an error
+    let calculation = tokio::task::spawn_blocking(move || {
+        check_calculable(&bytes)?;
+        let new_pp = new_pp(scope, &bytes, &scores.iter().collect::<Vec<_>>())?;
+        anyhow::Ok((scores, new_pp))
+    });
+    calculation.await?
 }
 
 /// Rejects beatmaps that would take too long to calculate. A thread that calculates can't be stopped,
@@ -487,7 +617,9 @@ fn plan(scope: Scope, ranked: i32, scores: &[BeatmapScore], new_pp: &HashMap<i64
     };
 
     Plan {
+        mods_changes: Vec::new(),
         pp_changes,
+        mods: scores.iter().map(|score| (score.id, score.mods)).collect(),
         status_changes,
         first_place,
         affected_users: affected_users.into_iter().collect(),
@@ -558,7 +690,10 @@ async fn write_changes(
     change_log: Option<&ChangeLog>,
     ctx: Arc<Context>,
 ) -> anyhow::Result<()> {
-    if plan.pp_changes.is_empty() && plan.status_changes.is_empty() && first_place_change.is_none()
+    if plan.mods_changes.is_empty()
+        && plan.pp_changes.is_empty()
+        && plan.status_changes.is_empty()
+        && first_place_change.is_none()
     {
         return Ok(());
     }
@@ -567,12 +702,28 @@ async fn write_changes(
     let mut connection = ctx.database.get().await?;
     let mut transaction = connection.deref_mut().begin().await?;
 
+    for change in &plan.mods_changes {
+        let update = sqlx::query(&format!(
+            "UPDATE {table} SET mods = ? WHERE id = ? AND mods = ?"
+        ))
+        .bind(change.new)
+        .bind(change.score_id)
+        .bind(change.old)
+        .execute(&mut transaction)
+        .await?;
+        ensure_unchanged(change.score_id, &update)?;
+    }
+
     for change in &plan.pp_changes {
-        sqlx::query(&format!("UPDATE {table} SET pp = ? WHERE id = ?"))
-            .bind(change.new)
-            .bind(change.score_id)
-            .execute(&mut transaction)
-            .await?;
+        let update = sqlx::query(&format!(
+            "UPDATE {table} SET pp = ? WHERE id = ? AND mods = ?"
+        ))
+        .bind(change.new)
+        .bind(change.score_id)
+        .bind(plan.mods[&change.score_id])
+        .execute(&mut transaction)
+        .await?;
+        ensure_unchanged(change.score_id, &update)?;
     }
 
     for change in &plan.status_changes {
@@ -635,6 +786,16 @@ async fn write_changes(
             .await?;
     }
     transaction.commit().await?;
+    Ok(())
+}
+
+/// A score can get or lose TD, or be removed, while its pp is calculated. The bests and the first place were
+/// chosen by that pp, so then none of the beatmap's changes are right.
+fn ensure_unchanged(score_id: i64, update: &MySqlQueryResult) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        update.rows_affected() > 0,
+        "score {score_id} changed while its pp was calculated"
+    );
     Ok(())
 }
 
@@ -917,6 +1078,16 @@ mod tests {
 
         assert_eq!(plan.first_place, None);
         assert!(plan.status_changes.is_empty() && plan.affected_users.is_empty());
+    }
+
+    #[test]
+    fn touch_device_leaves_the_other_mods() {
+        const HIDDEN_DOUBLE_TIME: i32 = 8 | 64;
+
+        let marked = with_touch_device(HIDDEN_DOUBLE_TIME, true);
+        assert_eq!(marked, HIDDEN_DOUBLE_TIME | 4);
+        assert_eq!(with_touch_device(marked, true), marked);
+        assert_eq!(with_touch_device(marked, false), HIDDEN_DOUBLE_TIME);
     }
 
     #[test]
