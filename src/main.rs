@@ -4,7 +4,7 @@ use lapin::ConnectionProperties;
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use performance_service::{
     api, config::Config, context::Context, deploy, individual_recalc, mass_recalc,
-    models::pool::DbPool, processor,
+    models::pool::DbPool, processor, repair_play_counts,
 };
 use redis::Client;
 use sqlx::{mysql::MySqlConnectOptions, ConnectOptions};
@@ -94,6 +94,7 @@ async fn main() -> anyhow::Result<()> {
         "mass_recalc" => mass_recalc::serve(context).await?,
         "deploy" => deploy::serve(context).await?,
         "individual_recalc" => individual_recalc::serve(context).await?,
+        "repair_play_counts" => repair_play_counts::serve(context).await?,
         _ => panic!("unknown app component"),
     }
 

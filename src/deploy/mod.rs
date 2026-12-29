@@ -38,7 +38,7 @@ pub(crate) const RACE_MARGIN_SECONDS: i32 = 30;
 const PROGRESS_LOG_INTERVAL: usize = 1000;
 /// A beatmap whose transaction MySQL rolls back to break a deadlock is recalculated again, up to
 /// this many times in all. The other side can only be a submission or a repair.
-const MAX_ATTEMPTS: usize = 3;
+pub(crate) const MAX_ATTEMPTS: usize = 3;
 
 /// A game mode with relax, autopilot or neither: a scores table and its stats.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -468,7 +468,7 @@ impl ScopeTotals {
     }
 }
 
-fn is_deadlock(error: &anyhow::Error) -> bool {
+pub(crate) fn is_deadlock(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<sqlx::Error>()
         .and_then(sqlx::Error::as_database_error)
