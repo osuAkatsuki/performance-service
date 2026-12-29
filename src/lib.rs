@@ -8,6 +8,7 @@ pub mod mass_recalc;
 pub mod models;
 mod periodic;
 pub mod processor;
+pub mod repair_play_counts;
 pub mod repairs;
 pub mod repositories;
 pub mod usecases;

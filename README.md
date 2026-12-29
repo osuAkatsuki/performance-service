@@ -13,6 +13,7 @@ The service runs different components based on the `APP_COMPONENT` environment v
 | `processor` | AMQP consumer for the rework recalculation and [repair](#repairs) queues, and keeps the [pp of beatmaps](#pp-of-beatmaps) up to date |
 | `mass_recalc` | CLI to queue all users for rework recalculation |
 | `individual_recalc` | CLI to queue a single user for rework recalculation |
+| `repair_play_counts` | CLI to fill or correct the [play counts of beatmapsets](#play-counts-of-beatmapsets) |
 
 ## Building
 
@@ -140,6 +141,21 @@ For the website's beatmap search, the `processor` component keeps `beatmap_pp` u
 | How many players farm each beatmap, and with which mods | Every 3 hours, from the 50 best plays of up to 1,000 active players in each mode |
 
 It reads the `.osu` files from the folder `OSU_FILES_DIR` if that has the current version. For the others it asks beatmaps-service, which then only looks in its storage and at Nekoha: osu! is never asked, because players need those requests. Without the folder it still works, but only as fast as files can be fetched.
+
+## Play counts of beatmapsets
+
+The website's beatmap search sorts sets by how often they were played, which it reads from `beatmapset_play_counts`. Triggers in the database update that table with every change to `beatmaps`. They're defined in [mysql-database](https://github.com/osuAkatsuki/mysql-database).
+
+`repair_play_counts` compares the table with `beatmaps`, prints how many rows differ with the first 20 of them, and counts their sets again. Run it to fill the table for the first time, after a restore from a backup, or whenever the counts look wrong. Players can keep playing meanwhile. With `REPAIR_PLAY_COUNTS_DRY_RUN=1` it changes nothing:
+
+```bash
+docker compose run --rm --no-deps \
+  -e APP_COMPONENT=repair_play_counts -e APP_ENV=production \
+  -e REPAIR_PLAY_COUNTS_DRY_RUN=1 \
+  performance-service-api
+```
+
+It fails if rows still differ after the repair. Then something changes `beatmaps` without the triggers, or changes the table itself.
 
 ## Rework Recalculation
 
