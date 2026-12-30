@@ -31,6 +31,25 @@ pub struct CalculateRequest {
     pub total_score: Option<i64>,
 }
 
+/// Each play can take a download of its beatmap from osu!, whose request limit all of Akatsuki shares.
+/// Our services ask for at most 5 at once.
+const MAX_PLAYS: usize = 10;
+
+#[derive(serde::Deserialize)]
+#[serde(try_from = "Vec<CalculateRequest>")]
+struct RequestedPlays(Vec<CalculateRequest>);
+
+impl TryFrom<Vec<CalculateRequest>> for RequestedPlays {
+    type Error = String;
+
+    fn try_from(plays: Vec<CalculateRequest>) -> Result<Self, Self::Error> {
+        if plays.len() > MAX_PLAYS {
+            return Err(format!("you can ask for at most {MAX_PLAYS} plays at once"));
+        }
+        Ok(Self(plays))
+    }
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct CalculateResponse {
     pub stars: f32,
@@ -327,7 +346,7 @@ pub fn full_combo(
 
 async fn calculate_play(
     Extension(ctx): Extension<Arc<Context>>,
-    Json(requests): Json<Vec<CalculateRequest>>,
+    Json(RequestedPlays(requests)): Json<RequestedPlays>,
 ) -> AppResult<impl IntoResponse> {
     let mut results = Vec::new();
 
@@ -391,8 +410,13 @@ async fn calculate_play(
 
 #[cfg(test)]
 mod tests {
-    use super::{calculator, vanilla_response, CalculateRequest, Calculator, AP, RX};
+    use super::{
+        calculator, vanilla_response, CalculateRequest, Calculator, RequestedPlays, AP, RX,
+    };
     use crate::usecases::vanilla_performance::{Play, PlayResult};
+    use axum::{body::Body, http::Request, routing::post, Json, Router};
+    use reqwest::StatusCode;
+    use tower::ServiceExt;
 
     /// A small osu!standard map written for these tests: streams, jumps, sliders and a spinner.
     const SYNTHETIC_MAP: &[u8] = include_bytes!("../../../tests/data/synthetic.osu");
@@ -441,6 +465,22 @@ mod tests {
             miss_count: 0,
             total_score: hit(5).map(i64::from),
         }
+    }
+
+    async fn status_for(plays: usize) -> StatusCode {
+        let app = Router::new().route("/", post(|_: Json<RequestedPlays>| async {}));
+        let plays: Vec<_> = (0..plays).map(|_| request(0, Some(100.0), None)).collect();
+        let request = Request::post("/")
+            .header("Content-Type", "application/json")
+            .body(Body::from(serde_json::to_vec(&plays).unwrap()))
+            .unwrap();
+        app.oneshot(request).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn refuses_more_than_10_plays_at_once() {
+        assert_eq!(status_for(10).await, StatusCode::OK);
+        assert_eq!(status_for(11).await, StatusCode::BAD_REQUEST);
     }
 
     // osu!'s value: `simulate mania synthetic.osu -m CL --greats 30 --goods 10 --oks 5 --mehs 2 --misses 3`
