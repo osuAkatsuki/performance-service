@@ -93,7 +93,7 @@ The `processor` component runs repairs one at a time from the durable RabbitMQ q
 
 | What changed | How it notices | Checked every |
 |--------------|----------------|---------------|
-| A restriction started or ended | `users.privileges` | 10 seconds |
+| A restriction started or ended | `users.privileges` | 30 seconds |
 | A beatmap started or stopped being ranked, approved, loved or qualified | `beatmaps.ranked` | minute |
 | A beatmap was updated or deleted | First places whose md5 no beatmap has | 10 minutes |
 | A player's scores were removed, or another one was made their best | The service that did it asks | 10 seconds |
