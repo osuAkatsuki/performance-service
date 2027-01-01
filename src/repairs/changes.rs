@@ -54,7 +54,7 @@ const PLAYERS_PER_MINUTE: i64 = 15;
 pub async fn watch(ctx: Arc<Context>) {
     let seconds = Duration::from_secs;
     tokio::join!(
-        repeat("restrictions", seconds(10), CHECK_TIMEOUT, || {
+        repeat("restrictions", seconds(30), CHECK_TIMEOUT, || {
             check_restrictions(&ctx)
         }),
         repeat("requests", seconds(10), CHECK_TIMEOUT, || check_requests(
