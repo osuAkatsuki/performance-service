@@ -218,6 +218,16 @@ async fn store(calculation: &Calculation, ctx: &Context) -> anyhow::Result<()> {
     } = calculation;
     let mut connection = ctx.database.get().await?;
     let mut transaction = connection.begin().await?;
+    // beatmaps-service also locks it first, so it can't save a new version or its stars meanwhile.
+    let current_md5: Option<String> =
+        sqlx::query_scalar("SELECT beatmap_md5 FROM beatmaps WHERE beatmap_id = ? FOR UPDATE")
+            .bind(beatmap.beatmap_id)
+            .fetch_optional(&mut transaction)
+            .await?;
+    if current_md5.as_ref() != Some(&beatmap.beatmap_md5) {
+        // The next run calculates the new version, if there is one.
+        return Ok(());
+    }
     let farmed: Vec<Farmed> = sqlx::query_as(
         "SELECT playstyle, mods, best_plays, popularity, is_usual FROM beatmap_pp
         WHERE beatmap_id = ?",
