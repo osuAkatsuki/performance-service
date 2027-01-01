@@ -225,6 +225,13 @@ async fn store(calculation: &Calculation, ctx: &Context) -> anyhow::Result<()> {
     .bind(beatmap.beatmap_id)
     .fetch_all(&mut transaction)
     .await?;
+    let osu_stars: Option<Option<f32>> = sqlx::query_scalar(
+        "SELECT stars FROM beatmap_pp WHERE beatmap_id = ? AND playstyle = 0 AND mods = 0",
+    )
+    .bind(beatmap.beatmap_id)
+    .fetch_optional(&mut transaction)
+    .await?;
+    let plays = with_osu_stars(plays, osu_stars.flatten());
     sqlx::query("DELETE FROM beatmap_pp WHERE beatmap_id = ?")
         .bind(beatmap.beatmap_id)
         .execute(&mut transaction)
@@ -233,7 +240,7 @@ async fn store(calculation: &Calculation, ctx: &Context) -> anyhow::Result<()> {
         "INSERT INTO beatmap_pp
             (beatmap_id, mode, playstyle, mods, pp, stars, best_plays, popularity, is_usual) ",
     )
-    .push_values(with_farmed(plays, &farmed), |mut row, (play, farmed)| {
+    .push_values(with_farmed(&plays, &farmed), |mut row, (play, farmed)| {
         row.push_bind(beatmap.beatmap_id)
             .push_bind(beatmap.mode)
             .push_bind(play.rx)
@@ -261,6 +268,22 @@ async fn store(calculation: &Calculation, ctx: &Context) -> anyhow::Result<()> {
     .await?;
     transaction.commit().await?;
     Ok(())
+}
+
+/// beatmaps-service saves osu!'s stars without mods with every version of a beatmap. They stay if we
+/// can't calculate our own, which are the same.
+fn with_osu_stars(plays: &[GoodPlay], osu_stars: Option<f32>) -> Vec<GoodPlay> {
+    plays
+        .iter()
+        .cloned()
+        .map(|play| match (play.rx, play.mods) {
+            (0, 0) => GoodPlay {
+                stars: play.stars.or(osu_stars),
+                ..play
+            },
+            _ => play,
+        })
+        .collect()
 }
 
 /// Keeps how many players farm it until they are counted again. Each playstyle has one row with its
@@ -348,6 +371,19 @@ mod tests {
         assert!(plays
             .iter()
             .all(|play| play.pp.is_none() && play.stars.is_some()));
+    }
+
+    #[test]
+    fn osu_stars_stay_if_there_are_none_of_ours() {
+        let stars = |plays: &[GoodPlay]| -> Vec<Option<f32>> {
+            with_osu_stars(plays, Some(4.0))
+                .iter()
+                .map(|play| play.stars)
+                .collect()
+        };
+        // Vanilla, relax and autopilot
+        assert_eq!(stars(&unknown_plays(0)), [Some(4.0), None, None]);
+        assert_eq!(stars(&[play(0, 0), play(0, DT)]), [Some(5.0), Some(5.0)]);
     }
 
     fn farmed(playstyle: i8, mods: i32, best_plays: i32, is_usual: bool) -> Farmed {

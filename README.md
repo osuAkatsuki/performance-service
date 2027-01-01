@@ -131,7 +131,7 @@ The processor makes the plays match that, in both directions, so undoing an answ
 
 ## PP of beatmaps
 
-For the website's beatmap search, the `processor` component keeps `beatmap_pp` up to date: what a play without misses and with 98% accuracy gives on each ranked and approved beatmap, for each playstyle and with every combination of EZ, HD, HR, DT and HT. Loved beatmaps only have their stars. The table is defined in [mysql-database](https://github.com/osuAkatsuki/mysql-database).
+For the website's beatmap search, the `processor` component keeps `beatmap_pp` up to date: what a play without misses and with 98% accuracy gives on each ranked and approved beatmap, for each playstyle and with every combination of EZ, HD, HR, DT and HT. Loved beatmaps only have their stars. beatmaps-service saves osu!'s stars without mods there for every beatmap, which stay for those that can't be calculated. The table is defined in [mysql-database](https://github.com/osuAkatsuki/mysql-database).
 
 | What | When |
 |------|------|
